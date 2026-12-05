@@ -12,7 +12,7 @@ from pathlib import Path
 
 from agent.tts_provider import TTSProvider
 
-# Hermes's text cleaner (tools/tts_text_normalize.py) writes units, currencies and symbols as
+# Hermes's text cleaner (speech/synthesis/text_normalize.py) writes units, currencies and symbols as
 # English words before any provider sees the text; a Czech voice gets them back in Czech.
 _CZECH_WORDS = tuple((re.compile(pattern), czech) for pattern, czech in (
     (r"(\d) to (-?\d)", r"\1 až \2"),  # temperature ranges: 11-17 °C
@@ -93,12 +93,18 @@ class PiperStream(TTSProvider):
         return {**tts, "piper": {**(tts.get("piper") or {}), **(tts.get("piper_stream") or {})}}
 
     def _load(self):
-        from tools.tts_tool_local import _load_piper_voice_for_config
+        try:
+            from speech.synthesis.local import _load_piper_voice_for_config
+        except ImportError:  # Hermes v0.23.5 and older
+            from tools.tts_tool_local import _load_piper_voice_for_config
         return _load_piper_voice_for_config(self._config())
 
     def _voice_metadata(self):
         """The voice's parsed ``.onnx.json`` if the voice is on disk (never downloads)."""
-        from tools.tts_tool_local import DEFAULT_PIPER_VOICE, _get_piper_voices_dir
+        try:
+            from speech.synthesis.local import DEFAULT_PIPER_VOICE, _get_piper_voices_dir
+        except ImportError:  # Hermes v0.23.5 and older
+            from tools.tts_tool_local import DEFAULT_PIPER_VOICE, _get_piper_voices_dir
         piper = self._config()["piper"]
         name = piper.get("voice") or DEFAULT_PIPER_VOICE
         onnx = Path(name).expanduser()

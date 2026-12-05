@@ -4,7 +4,7 @@ import importlib
 
 def czech(text: str) -> str:
     """Hermes's real cleaner, then the plugin's Czech fix-up (what a Czech voice gets)."""
-    from tools.tts_text_normalize import prepare_spoken_text
+    from speech.synthesis.text_normalize import prepare_spoken_text
     piper_stream = importlib.import_module("hermes_plugins.hermes_3310.piper_stream")
     return piper_stream.czech_spoken(prepare_spoken_text(text, max_chars=None))
 

@@ -322,8 +322,8 @@ class FakeSTT:
         self.transcripts = list(transcripts) or ["Jaké bude zítra počasí?"]
         self.delay, self.local = delay, local
         self.seconds, self.paths, self.local_calls = [], [], 0
-        monkeypatch.setattr("tools.transcription_tools.transcribe_audio", self.cloud)
-        monkeypatch.setattr("tools.transcription_tools.transcribe_audio_local_fallback", self.fallback)
+        monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio", self.cloud)
+        monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio_local_fallback", self.fallback)
 
     def _record(self, path):
         import wave

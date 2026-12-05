@@ -21,10 +21,10 @@ DESCRIPTION = "Smaže starou složku v Dokumentech."
 
 class Approval:
     """A command Hermes asks the caller's OK for. ``decision`` is what the waiting agent gets:
-    ``{"resolved", "choice", ...}`` from ``tools.approval_gateway_wait``."""
+    ``{"resolved", "choice", ...}`` from ``approval.gateway_wait``."""
 
     def __init__(self, adapter, chat_id: str, command: str = COMMAND, **flags):
-        from tools.approval_gateway_wait import _await_gateway_decision
+        from approval.gateway_wait import _await_gateway_decision
 
         loop = asyncio.get_running_loop()
         call = adapter._calls.get(chat_id)

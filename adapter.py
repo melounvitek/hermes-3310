@@ -106,7 +106,10 @@ def _tts():
 
 def _transcribe_wav(pcm: bytes, local: bool) -> dict:
     """One recognition attempt in an STT worker, on its own WAV that it removes afterwards."""
-    from tools.transcription_tools import transcribe_audio, transcribe_audio_local_fallback
+    try:
+        from speech.transcription.transcriber import transcribe_audio, transcribe_audio_local_fallback
+    except ImportError:  # Hermes v0.23.5 and older
+        from tools.transcription_tools import transcribe_audio, transcribe_audio_local_fallback
     fd, path = tempfile.mkstemp(prefix="phone-", suffix=".wav")
     try:
         with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as w:
@@ -732,7 +735,10 @@ class PhoneAdapter(BasePlatformAdapter):
     async def _synthesize(text: str, as_written: bool = False) -> bytes:
         """``text`` spoken as call audio, made fit for speech by Hermes's text cleaner and the voice unless
         ``as_written``."""
-        from tools.tts_text_normalize import prepare_spoken_text
+        try:
+            from speech.synthesis.text_normalize import prepare_spoken_text
+        except ImportError:  # Hermes v0.23.5 and older
+            from tools.tts_text_normalize import prepare_spoken_text
         tts = _tts()
         if not as_written:
             text = prepare_spoken_text(text, max_chars=None)

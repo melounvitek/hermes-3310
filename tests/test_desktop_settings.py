@@ -119,7 +119,7 @@ def test_instructions_from_the_plugin_page_are_added_to_what_hermes_is_told_on_c
 
 
 async def test_calls_are_recognised_in_the_language_set_on_the_plugin_page(make_adapter, tmp_path, monkeypatch):
-    from tools.transcription_tools import transcribe_audio
+    from speech.transcription.transcriber import transcribe_audio
 
     languages = []
 
@@ -127,7 +127,7 @@ async def test_calls_are_recognised_in_the_language_set_on_the_plugin_page(make_
         languages.append(language)
         return {"success": True, "transcript": "Jaké bude počasí?"}
 
-    monkeypatch.setattr("tools.transcription_tools._route_stt_provider", stt_provider)
+    monkeypatch.setattr("speech.transcription.transcriber._route_stt_provider", stt_provider)
     adapter = make_adapter(language="cs")
     assert await adapter.connect()
     events = recording_handler(adapter)

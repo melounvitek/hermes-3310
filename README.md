@@ -237,7 +237,7 @@ faster model for voice turns can be set as `auxiliary.voice_chat` (Desktop: Sett
 
 - The tests use Hermes's real plugin loader and streaming-speech pipeline; only the LLM and Hermes's speech
   recognition are faked (the spoken-PIN tests run the local Whisper model).
-- They run in the Python environment of a Hermes Agent checkout (`HERMES_AGENT_DIR`, default
+- They run in the Python environment of a Hermes Agent v0.23.6 or newer checkout (`HERMES_AGENT_DIR`, default
   `~/.hermes/hermes-agent`) with its development extras (pytest, pytest-asyncio, pytest-timeout).
 - Tests that speak need the Piper voice in `PHONE_TEST_VOICE` (default
   `~/.hermes/cache/piper-voices/cs_CZ-jirka-medium.onnx`) and are skipped without it. Get it with

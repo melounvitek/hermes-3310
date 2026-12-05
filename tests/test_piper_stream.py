@@ -20,7 +20,7 @@ def test_registered_as_a_pcm_streaming_provider_at_the_voice_rate(hermes):
 
 
 def test_hermes_streaming_path_resolves_it(hermes):
-    from tools.tts_streaming import resolve_streaming_provider
+    from speech.synthesis.streaming import resolve_streaming_provider
     hermes.configure(streaming_tts())
     hermes.load()
 

@@ -1,10 +1,13 @@
 """Round 3: what the caller says reaches Hermes as text; unclear or slow recognition is handled."""
 import asyncio
+import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from conftest import PIN, FakeSTT, Phone, logged_in_phone, until
+from conftest import PIN, FakeSTT, Phone, logged_in_phone, streaming_tts, until
 
 
 def recording_handler(adapter):
@@ -135,3 +138,62 @@ async def test_an_internal_error_ends_the_call_instead_of_leaving_it_silent(phon
     await phone.say("Něco, čemu nikdo nerozumí.")
 
     await asyncio.wait_for(phone.hung_up.wait(), timeout=10)
+
+
+@pytest.fixture
+def openai_keys(monkeypatch):
+    """OpenAI's speech recognition on this machine: hears "Kolik je hodin?" in everything; the API key of each
+    request is added to the list."""
+    keys = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            keys.append(self.headers["Authorization"].removeprefix("Bearer "))
+            body = json.dumps({"text": "Kolik je hodin?"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr("speech.transcription.cloud.OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    yield keys
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def multiplexing(hermes, monkeypatch):
+    """The gateway serves several profiles (with gateway.multiplex_profiles, even when there is only one): a
+    profile's keys reach only code that runs in its scope."""
+    from agent import secret_scope
+    from tui_gateway import launch_profile_policy
+    monkeypatch.setattr(launch_profile_policy, "_snapshot", None)  # the launch env it freezes is this test's
+    secret_scope.set_multiplex_active(True)
+    yield
+    secret_scope.set_multiplex_active(False)
+
+
+async def test_speech_is_recognised_with_the_profiles_key_when_the_gateway_serves_several_profiles(
+        hermes, multiplexing, openai_keys, make_adapter, monkeypatch):
+    for name in ("OPENAI_API_KEY", "VOICE_TOOLS_OPENAI_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    (hermes.home / ".env").write_text("OPENAI_API_KEY=sk-profile\n")
+    hermes.configure(streaming_tts(), stt={"provider": "openai", "openai": {"model": "gpt-transcribe"}})
+    adapter = make_adapter()
+    assert await adapter.connect()
+    events = recording_handler(adapter)
+    phone = await logged_in_phone(adapter)
+
+    await phone.say("Kolik je hodin?")
+    await until(lambda: events)
+
+    assert [e.text for e in events] == ["Kolik je hodin?"] and openai_keys == ["sk-profile"]
+    await phone.hang_up()
+    await adapter.disconnect()

@@ -104,6 +104,18 @@ def _tts():
     return get_provider("piper_stream")
 
 
+def _profile_scope():
+    """Recognition runs outside the gateway's turn scope, and a gateway serving several profiles
+    (``gateway.multiplex_profiles``) gives a profile's keys only to code in its scope. Without multiplexing the
+    key is in the environment."""
+    try:
+        from agent.runtime_scope import bind_profile_scope
+        from agent.secret_scope import is_multiplex_active
+    except ImportError:  # Hermes v0.23.1 and older
+        return contextlib.nullcontext()
+    return bind_profile_scope(get_hermes_home()) if is_multiplex_active() else contextlib.nullcontext()
+
+
 def _transcribe_wav(pcm: bytes, local: bool) -> dict:
     """One recognition attempt in an STT worker, on its own WAV that it removes afterwards."""
     try:
@@ -114,7 +126,8 @@ def _transcribe_wav(pcm: bytes, local: bool) -> dict:
     try:
         with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as w:
             w.setnchannels(1), w.setsampwidth(2), w.setframerate(SR), w.writeframes(pcm)
-        return transcribe_audio_local_fallback(path) if local else transcribe_audio(path, source="phone")
+        with _profile_scope():
+            return transcribe_audio_local_fallback(path) if local else transcribe_audio(path, source="phone")
     finally:
         os.unlink(path)
 

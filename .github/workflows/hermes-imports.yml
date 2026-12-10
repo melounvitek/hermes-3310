@@ -1,7 +1,9 @@
-name: Hermes imports
+name: Latest Hermes
 
-# A Hermes release that moves a module the plugin imports breaks calls while the plugin still loads (v0.23.6 did),
-# so the imports are checked against the latest stable release every day, not only when the plugin changes.
+# A Hermes release can break calls while the plugin still loads: v0.23.6 moved a module the plugin imports, and
+# v1.0.0 stopped giving the plugin's speech recognition the profile's key on a multiplexing gateway. So the imports
+# and recognition with the profile's key are checked against the latest stable release every day, not only when
+# the plugin changes.
 on:
   pull_request:
   schedule:
@@ -29,8 +31,13 @@ jobs:
           echo "Hermes $tag"
           git clone --quiet --depth 1 --branch "$tag" https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
           cd "$RUNNER_TEMP/hermes-agent"
-          uv sync --frozen
+          uv sync --frozen --extra piper
           uv pip install pytest pytest-asyncio pytest-timeout numpy pyyaml
-      - run: '"$RUNNER_TEMP/hermes-agent/.venv/bin/python" -m pytest tests/test_hermes_imports.py'
+      - name: Download the Piper voice the test caller speaks with
+        run: '"$RUNNER_TEMP/hermes-agent/.venv/bin/python" -m piper.download_voices cs_CZ-jirka-medium --download-dir "$RUNNER_TEMP/voices"'
+      - run: |
+          "$RUNNER_TEMP/hermes-agent/.venv/bin/python" -m pytest tests/test_hermes_imports.py \
+            tests/test_call_listening.py::test_speech_is_recognised_with_the_profiles_key_when_the_gateway_serves_several_profiles
         env:
           HERMES_AGENT_DIR: ${{ runner.temp }}/hermes-agent
+          PHONE_TEST_VOICE: ${{ runner.temp }}/voices/cs_CZ-jirka-medium.onnx

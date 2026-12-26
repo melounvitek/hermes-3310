@@ -1,6 +1,7 @@
 """Loopback TLS clients vs the real broker and simulated Asterisk. No SIP or gateway needed."""
 import asyncio
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -120,6 +121,29 @@ async def test_failed_audio_write_or_spool_does_not_end_another_call(pbx, monkey
         assert await rb.readexactly(323) == b"\x10\x01\x40" + b"b" * 320
         wa.close()
         wb.close()
+
+
+async def test_stalled_asterisk_socket_is_aborted_without_starving_the_second_call(pbx):
+    async with client(pbx, "a") as a:
+        one, _, wa = await incoming(pbx)
+        two, rb, wb = await incoming(pbx)
+        await a.recv()
+        await a.recv()
+        # Stop reading and fill the real TCP send buffer. A flushing close would wait forever.
+        wa.transport.pause_reading()
+        wa.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        stalled = pbx.sessions["a"].calls[one.bytes].writer
+        stalled.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        stalled.write(bytes(1024 * 1024))
+        await a.send(one.bytes + b"\x10" + b"a" * 320)
+        await a.send(two.bytes + b"\x10" + b"b" * 320)
+        try:
+            assert await asyncio.wait_for(a.recv(), 3) == f"end {one}"
+            assert await asyncio.wait_for(rb.readexactly(323), 1) == b"\x10\x01\x40" + b"b" * 320
+        finally:
+            stalled.transport.abort()
+            wa.close()
+            wb.close()
 
 
 async def test_tenants_cannot_send_raw_audiosocket_or_dtmf(pbx):

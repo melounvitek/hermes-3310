@@ -37,7 +37,8 @@ class Session:
                         try:
                             await asyncio.wait_for(line.send_frame(AUDIO, message[17:]), 1)
                         except OSError:
-                            line.close()  # Asterisk hung up or stalled on just this call
+                            # A flushing close can wait forever on a stalled socket and strand bridge().
+                            line.writer.transport.abort()
                     continue  # in-flight frames after a hangup are harmless
                 command, _, params = message.partition(" ")
                 identifier, _, number = params.partition(" ")

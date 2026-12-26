@@ -102,3 +102,9 @@ WebSocket per instance and only maps media within that connection. A new session
 check callers again and run the same call logic as standalone. The PBX is trusted with audio and keypad tones;
 its unauthenticated AudioSocket must stay inside an isolated private network namespace. Thinny can provision
 this setup but needs no telephony code. See [Shared PBX](SHARED_PBX.md).
+
+## Shared caller numbers: choose by keypad before the gateway PIN
+When one mobile belongs to several gateways, only the broker knows which choices that caller is allowed to
+hear. It renders a Czech menu locally at startup and consumes one key before sending anything to a gateway.
+Configured IDs, not currently connected sessions, determine the keys: an outage must never silently select a
+different instance. A call placed by a gateway already has an owner, so even a shared destination skips the menu.

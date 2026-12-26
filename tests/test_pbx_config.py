@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from conftest import ROOT
+from conftest import CALLER, HOME_NUMBER, ROOT, VOICE
 
 
 @pytest.fixture(name="config")
@@ -32,10 +32,72 @@ def load(tmp_path, config):
 def test_odorik_routes_canonical_numbers_and_czech_domestic_only(tmp_path, config):
     pbx = load(tmp_path, config)
     for number in ['+420777000111', '420777000111', '00420777000111', '777000111']:
-        assert pbx.route(number) == 'a'
-    assert pbx.route('420777000222') == 'b'
+        assert pbx.matches(number) == ('a',)
+    assert pbx.matches('420777000222') == ('b',)
     for number in ['421777000111', '000420777000111', '000111', '', 'private', '+420777000111x']:
-        assert pbx.route(number) is None
+        assert not pbx.matches(number)
+
+
+def share_number(config):
+    config['menu_voice'] = str(VOICE)
+    a, b = config['instances'].values()
+    a['menu_label'] = 'Vítek'
+    b.update(menu_label='Ivet', home_number=HOME_NUMBER)
+    b['allowed_callers'].append(HOME_NUMBER)
+    config['instances'] = {'b': b, 'a': a}  # JSON order must not decide the keys
+
+
+def test_shared_routes_keep_independent_homes_and_stable_order(tmp_path, config):
+    share_number(config)
+    pbx = load(tmp_path, config)
+    for caller in [CALLER, '+' + CALLER, HOME_NUMBER, '777000111']:
+        assert pbx.matches(caller) == ('a', 'b')
+    assert pbx.matches('777000222') == ('b',)
+    assert not pbx.matches('+777000111') and not pbx.matches('421777000111')
+    assert pbx.homes == {'a': HOME_NUMBER, 'b': HOME_NUMBER}
+
+
+@pytest.mark.parametrize('bad', ['', '  Ivet', 'Ivet ', 'Ivet  B', 'Ivet-1', 'A\nB', 'a' * 41, 'VÍTEK', None, 1])
+def test_overlapping_callers_need_distinct_speakable_labels(tmp_path, config, bad):
+    share_number(config)
+    config['instances']['b']['menu_label'] = bad
+    with pytest.raises(ValueError):
+        load(tmp_path, config)
+
+
+def test_overlap_requires_labels_and_a_local_voice(tmp_path, config):
+    share_number(config)
+    for bad in [None, '', 'relative.onnx', 'https://example.invalid/voice.onnx']:
+        with pytest.raises(ValueError):
+            load(tmp_path, config | {'menu_voice': bad})
+    del config['menu_voice']
+    with pytest.raises(ValueError):
+        load(tmp_path, config)
+    config['menu_voice'] = str(VOICE)
+    del config['instances']['a']['menu_label']
+    with pytest.raises(ValueError):
+        load(tmp_path, config)
+
+
+@pytest.mark.parametrize('domestic_first', [True, False])
+def test_domestic_alias_cannot_be_a_separate_route(tmp_path, config, domestic_first):
+    share_number(config)
+    name = 'a' if domestic_first else 'b'
+    config['instances'][name]['allowed_callers'] = ['777000111']
+    del config['instances'][name]['home_number']
+    with pytest.raises(ValueError):
+        load(tmp_path, config)
+
+
+def test_menu_has_at_most_nine_choices_per_number(tmp_path, config, monkeypatch):
+    share_number(config)
+    for name in 'cdefghij':
+        monkeypatch.setenv('PBX_TOKEN_' + name, f'{ord(name):064x}')
+        config['instances'][name] = dict(allowed_callers=[CALLER], menu_label=name)
+    with pytest.raises(ValueError):
+        load(tmp_path, config)
+    config['instances']['j']['allowed_callers'] = ['420777000333']
+    assert load(tmp_path, config).matches(CALLER) == tuple('abcdefghi')
 
 
 @pytest.mark.parametrize('bad', [dict(bind='0.0.0.0'), dict(bind='8.8.8.8'), dict(port=0),
@@ -45,7 +107,7 @@ def test_unsafe_server_config_rejected(tmp_path, config, bad):
         load(tmp_path, config | bad)
 
 
-@pytest.mark.parametrize('bad', [dict(allowed_callers=['00420777000111']), dict(allowed_callers=['777000111']),
+@pytest.mark.parametrize('bad', [dict(allowed_callers=['00420777000222', '+420777000222']), dict(allowed_callers=['777000111']),
                                 dict(allowed_callers=[]), dict(allowed_callers='1234'), dict(home_number='00420777000111'),
                                 dict(home_number='00420777000222\n'), dict(token='unsafe')])
 def test_ambiguous_routes_or_unauthorized_home_rejected(tmp_path, config, bad):

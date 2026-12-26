@@ -13,6 +13,10 @@ phone ─ SIP provider ◄─ Asterisk (Docker, registers outbound) ─ AudioSoc
 
 Asterisk logs in to your SIP provider like a desk phone, so you need no public IP, port forward or tunnel.
 
+This standalone setup is the default. To share one private Odorik registration across independent gateways,
+see [Optional shared PBX](SHARED_PBX.md) instead. Remote gateways connect outbound over authenticated TLS
+WebSockets, without SIP credentials, local Asterisk or Docker. PINs, approvals and messages stay per gateway.
+
 **Status: experimental.** Its author uses it daily on a Czech line from Odorik, on Linux, for calls in both
 directions. Tested with Hermes Agent v0.22.5 and newer. Other providers, languages and set-ups have not been
 tried yet.
@@ -235,6 +239,8 @@ faster model for voice turns can be set as `auxiliary.voice_chat` (Desktop: Sett
 ~/.hermes/hermes-agent/venv/bin/python -m pytest -q          # about 7 minutes
 ```
 
+- For the shared PBX tests, have `openssl` and `websockets>=14,<17` in the test environment. Neither is
+  an added runtime requirement for standalone gateways.
 - The tests use Hermes's real plugin loader and streaming-speech pipeline; only the LLM and Hermes's speech
   recognition are faked (the spoken-PIN tests run the local Whisper model).
 - They run in the Python environment of a Hermes Agent v0.23.6 or newer checkout (`HERMES_AGENT_DIR`, default

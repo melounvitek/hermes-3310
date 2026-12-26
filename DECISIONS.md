@@ -94,3 +94,11 @@ model cannot leave out. Hence approve once only, keys only after the whole promp
 means refused. A refusal by the safety check can still be overridden once, as in Hermes, after a warning. Two
 minutes for a key, as a call is shorter than Hermes's five-minute wait; the keys are repeated every 30 s so the
 silence does not sound like a dropped call. On by default (`approvals: deny` turns it off).
+
+## Optional private PBX, not a shared gateway
+Sharing a SIP registration must not mean sharing a Hermes account, PIN, approvals, messages or access to
+Asterisk. The broker owns the routing table, outbound limits and call files. It authenticates one outbound TLS
+WebSocket per instance and only maps media within that connection. A new session gets no old calls. Gateways
+check callers again and run the same call logic as standalone. The PBX is trusted with audio and keypad tones;
+its unauthenticated AudioSocket must stay inside an isolated private network namespace. Thinny can provision
+this setup but needs no telephony code. See [Shared PBX](SHARED_PBX.md).

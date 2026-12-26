@@ -6,7 +6,7 @@ endpoint_identifier_order=ip
 [udp]
 type=transport
 protocol=udp
-bind=0.0.0.0:${SIP_PORT}
+bind=${SIP_BIND}:${SIP_PORT}
 
 [sip-reg]
 type=registration
@@ -46,6 +46,7 @@ rtp_symmetric=yes
 force_rport=yes
 rewrite_contact=yes
 dtmf_mode=rfc4733
+${MEDIA_OPTIONS}
 
 [sip-identify]
 type=identify

@@ -18,7 +18,6 @@ import json
 import logging
 import os
 import re
-import struct
 import tempfile
 import time
 import urllib.parse
@@ -39,30 +38,34 @@ from hermes_constants import get_hermes_home
 from tools.approval import (ack_gateway_approval, resolve_gateway_approval_card,
                             restrict_gateway_approval_card_to_deny, withdraw_gateway_approval)
 
+from .asterisk_io import (AUDIO, CALL_ID, DTMF, ERROR, HANGUP, MAX_CALLS_PER_HOUR, RING_TIMEOUT_S, TAKE_TIMEOUT_S,
+                          AudioSocket, taken, write_call_file)
 from .audio import (FRAME_BYTES, HEARD_TICK, READY_BEEP, SR, STOP_TONE, THINK_BEEP, SpeechDetector, is_garbage,
                     to_call_rate)
 
 logger = logging.getLogger(__name__)
 
-HANGUP, CALL_ID, DTMF, AUDIO, ERROR = 0x00, 0x01, 0x03, 0x10, 0xFF
 PIN_ATTEMPTS, PIN_TIMEOUT_S = 3, 20
 MAX_WRONG_PINS = 10  # in an hour, across calls; then the line answers nobody until the hour has passed
 IDLE_TIMEOUT_S = 10  # longest wait for a stopped turn to end before the next question is sent
 LOCAL_STT_TIMEOUT_S = 30  # local Whisper took 9-26 s per sentence under load on the author's machine
 HOME_NUMBER_INVALID = ("PHONE_HOME_NUMBER must be your number in the provider's dial format (digits only) "
                        "and match an entry of PHONE_ALLOWED_CALLERS")
-MAX_CALLS_PER_HOUR = 6  # a runaway cron job must not keep ringing the phone
 # Cron's English header and footer around a job's output (cron.wrap_response): not read aloud.
 CRON_WRAPPER = re.compile(r"Cronjob Response: [^\n]*\n(?:\(job_id: [^\n]*\)\n)?-+\n\n(.*?)"
                           r"(?:\n\nTo stop or manage this job, .*)?", re.S)
-TAKE_TIMEOUT_S = 5  # Asterisk takes a call file at once; one it did not take is withdrawn
-RING_TIMEOUT_S = 60  # the dialplan rings for 20 s; after this the call is given up in any case
 MISSED_KEEP_S = 24 * 3600  # a missed message older than this is stale and dropped
 KEYS_AGAIN_S = 30  # while an approval waits for a key, its keys are said again this often
 DESCRIBE_TIMEOUT_S = 15  # longest wait for the auxiliary model's description of a command
 WEB_ADDRESS = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"`<>]+", re.I)  # up to a quote, as written in code
 PIN_DIGIT_WORDS = {"nula": 0, "jedna": 1, "jeden": 1, "dva": 2, "dvě": 2, "tři": 3, "čtyři": 4, "pět": 5,
                    "šest": 6, "sedm": 7, "sedum": 7, "osm": 8, "osum": 8, "devět": 9}
+
+
+def pbx_settings():
+    values = tuple(str(get_scoped_secret("PHONE_PBX_" + key, "") or "")
+                   for key in ("URL", "INSTANCE", "TOKEN", "CA_FILE"))
+    return values if any(values) else None
 
 
 def _digits(number: str) -> str:
@@ -162,8 +165,8 @@ class Call:
     """One AudioSocket connection. Audio queued with ``play`` goes out as paced 20 ms frames;
     silence is sent while idle because Asterisk drops a socket that stays quiet for 2 s."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        self.reader, self.writer = reader, writer
+    def __init__(self, line):
+        self.line = line
         self.id = ""
         self.user_id: Optional[str] = None  # the matched allow-list entry, once the PIN was entered
         self.session_key = ""
@@ -220,19 +223,13 @@ class Call:
             await asyncio.sleep(0.02)
         await asyncio.sleep(0.1)
         with contextlib.suppress(ConnectionError, RuntimeError):
-            self.writer.write(bytes([HANGUP, 0, 0]))
-            await self.writer.drain()
-
-    async def read_frame(self) -> tuple[int, bytes]:
-        head = await self.reader.readexactly(3)
-        length = struct.unpack(">H", head[1:])[0]
-        return head[0], await self.reader.readexactly(length) if length else b""
+            await self.line.send_frame(HANGUP)
 
     async def read_frames(self) -> None:
         try:
             with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
                 while True:
-                    kind, payload = await self.read_frame()
+                    kind, payload = await self.line.read_frame()
                     if kind == HANGUP:
                         return
                     if kind == AUDIO and self.detector is not None:
@@ -268,8 +265,7 @@ class Call:
                     del self.playout[:FRAME_BYTES]
                     self.voice = self.voice and bool(self.playout)
                 frame = frame.ljust(FRAME_BYTES, b"\x00")
-                self.writer.write(bytes([AUDIO]) + struct.pack(">H", FRAME_BYTES) + frame)
-                await self.writer.drain()
+                await self.line.send_frame(AUDIO, frame)
                 next_at = max(next_at + 0.02, time.monotonic() - 0.06)  # catch up after a stall, not burst
                 await asyncio.sleep(max(0.0, next_at - time.monotonic()))
 
@@ -287,6 +283,8 @@ class PhoneAdapter(BasePlatformAdapter):
         # What the adapter says itself, e.g. self._phrases["pin"].
         self._phrases = {key.removeprefix("phrase_"): text for key, text in settings.items()
                          if key.startswith("phrase_")}
+        self._pbx_settings = pbx_settings()
+        self._remote = None
         self._pin = str(get_scoped_secret("PHONE_PIN", "") or "").strip()
         self._allowed = [c.strip() for c in str(get_scoped_secret("PHONE_ALLOWED_CALLERS", "") or "").split(",")
                          if _digits(c)]
@@ -295,7 +293,7 @@ class PhoneAdapter(BasePlatformAdapter):
         self._home = (self._allowed_entry(self._home_number) if re.fullmatch(r"[0-9]+", self._home_number)
                       else None)  # its allow-list entry: the user's identity on calls
         # Shown on Hermes's calls; set per call, so a change needs no Asterisk re-install.
-        self._caller_id = str(get_scoped_secret("SIP_CALLER_ID", "") or "").strip()
+        self._caller_id = "" if self._pbx_settings else str(get_scoped_secret("SIP_CALLER_ID", "") or "").strip()
         self._outgoing_dir = Path(extra.get("outgoing_dir") or get_hermes_home() / "phone" / "outgoing").expanduser()
         self._outbound: Optional[Outbound] = None
         self._missed_file = get_hermes_home() / "phone" / "missed.json"
@@ -327,26 +325,38 @@ class PhoneAdapter(BasePlatformAdapter):
             logger.error("phone: %s, not answering calls", message)
             self._set_fatal_error("config_missing", message, retryable=False)
             return False
-        if not _is_loopback(self._host):  # AudioSocket has no authentication
+        if self._pbx_settings:
+            try:
+                from .pbx_client import RemotePBX
+                self._remote = RemotePBX(*self._pbx_settings, self._on_call, self._remote_missed)
+            except (ImportError, ValueError, OSError):
+                message = "check PHONE_PBX_* settings, CA and websockets installation"
+                logger.error("phone: %s", message)
+                self._set_fatal_error("config_invalid", message, retryable=False)
+                return False
+            self._spawn(self._remote.run())
+        elif not _is_loopback(self._host):  # AudioSocket has no authentication
             message = f"platforms.phone.host must be this machine (127.0.0.1), not {self._host}"
             logger.error("phone: %s, not answering calls", message)
             self._set_fatal_error("config_invalid", message, retryable=False)
             return False
-        try:
-            self._server = await asyncio.start_server(self._on_call, self._host, self._port)
-        except OSError as e:
-            logger.error("phone: cannot listen on %s:%s: %s", self._host, self._port, e)
-            self._set_fatal_error("bind_failed", str(e), retryable=True)
-            return False
-        self.port = self._server.sockets[0].getsockname()[1]
+        else:
+            try:
+                self._server = await asyncio.start_server(lambda r, w: self._on_call(AudioSocket(r, w)),
+                                                          self._host, self._port)
+            except OSError as e:
+                logger.error("phone: cannot listen on %s:%s: %s", self._host, self._port, e)
+                self._set_fatal_error("bind_failed", str(e), retryable=True)
+                return False
+            self.port = self._server.sockets[0].getsockname()[1]
+            logger.info("phone: waiting for Asterisk on AudioSocket %s:%s (Asterisk runs in Docker, set it up with %s)",
+                        self._host, self.port, Path(__file__).with_name("install-asterisk.sh"))
         # Its own workers: a recognition left running after the cutoff must not hold up speech synthesis.
         self._stt_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="phone-stt")
         self._warm_task = asyncio.create_task(self._warm_voice())
         if self._spoken_pin:
             self._spawn(asyncio.to_thread(self._load_pin_model))
         self._mark_connected()
-        logger.info("phone: waiting for Asterisk on AudioSocket %s:%s (Asterisk runs in Docker, set it up with %s)",
-                    self._host, self.port, Path(__file__).with_name("install-asterisk.sh"))
         if self._home_number and self._home is None:
             logger.error("phone: %s, Hermes cannot call you", HOME_NUMBER_INVALID)
         if self._caller_id and not self._caller_id.isdigit():
@@ -389,20 +399,23 @@ class PhoneAdapter(BasePlatformAdapter):
         except Exception:
             logger.warning("phone: could not load the Piper voice", exc_info=True)
 
-    async def _on_call(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        call, tasks, outbound = Call(reader, writer), [], None
-        self._connections.add(asyncio.current_task())
+    async def _on_call(self, line, caller=None) -> None:
+        call, tasks, outbound = Call(line), [], None
+        if not self._remote:  # the PBX connection owns its own call tasks
+            self._connections.add(asyncio.current_task())
         try:
-            kind, payload = await asyncio.wait_for(call.read_frame(), timeout=5)
+            kind, payload = await asyncio.wait_for(line.read_frame(), timeout=5)
             if kind != CALL_ID or len(payload) != 16:
                 return
             call.id = str(uuid.UUID(bytes=payload))
-            if self._outbound and self._outbound.call_id == call.id:  # the call Hermes placed
+            if not caller and self._outbound and self._outbound.call_id == call.id:  # the call Hermes placed
                 outbound = self._outbound
                 outbound.answered = True
                 call.deliveries = outbound.messages  # deliveries until the PIN join it
+            elif caller == "":  # remote answer to a request no longer pending
+                return
             tasks = [asyncio.create_task(call.write_paced()), asyncio.create_task(call.read_frames())]
-            call.user_id = await self._admit(call, outbound is not None)
+            call.user_id = await self._admit(call, outbound is not None, caller)
             call.detector = None  # nothing said during the PIN ever goes to Hermes's speech recognition
             call.drop_utterances()
             if call.user_id is None:
@@ -447,7 +460,7 @@ class PhoneAdapter(BasePlatformAdapter):
             if call.session_key and self._busy(call):
                 with contextlib.suppress(Exception):
                     await self._stop_turn(call)  # hung up while Hermes works: stop it
-            writer.close()
+            line.close()
             logger.info("phone: call %s ended", call.id[:8] or "?")
 
     async def _listen(self, call: Call) -> None:
@@ -563,13 +576,14 @@ class PhoneAdapter(BasePlatformAdapter):
 
     # --- access: allow-list, then PIN, before anything reaches Hermes
 
-    async def _admit(self, call: Call, outbound: bool) -> Optional[str]:
+    async def _admit(self, call: Call, outbound: bool, caller: Optional[str]) -> Optional[str]:
         """The caller's allow-list entry if the number is allowed and the PIN was entered, else None.
         A call Hermes placed went to PHONE_HOME_NUMBER, but whoever answered still needs the PIN."""
         if outbound:
             entry = self._home
         else:
-            caller = await self._caller_number(call.id)
+            if caller is None:
+                caller = await self._caller_number(call.id)
             entry = self._allowed_entry(caller)
             if entry is None:
                 logger.warning("phone: call %s from %s is not on the allow-list", call.id[:8], _redact(caller))
@@ -631,6 +645,12 @@ class PhoneAdapter(BasePlatformAdapter):
         callers without the country code (Odorik: 777000111 for 420777000111), so a shorter number of 9+
         digits matches the end of an entry; a full number must match exactly (421777000111 does not)."""
         number = _international(caller)
+        if self._pbx_settings:
+            # Mirror the broker's only domestic alias; a suffix in another country is not this caller.
+            numbers = {number}
+            if caller == number and len(number) == 9:
+                numbers.add("420" + number)
+            return next((entry for entry in self._allowed if _international(entry) in numbers), None)
         return next((entry for entry in self._allowed if number and (
             (allowed := _international(entry)) == number
             or (9 <= len(number) < len(allowed) and allowed.endswith(number)))), None)
@@ -938,13 +958,19 @@ class PhoneAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=f"phone: at most {MAX_CALLS_PER_HOUR} calls an hour")
             self._placed.append(now)
             outbound = self._outbound = Outbound(str(uuid.uuid4()), [text])
+            if self._pbx_settings:
+                if self._remote and await self._remote.dial(outbound.call_id, self._home_number):
+                    return SendResult(success=True)
+                if self._outbound is outbound and not outbound.answered:
+                    self._outbound = None
+                return SendResult(success=False, error="phone: shared PBX unavailable or call refused")
             request = self._outgoing_dir / f"{outbound.call_id}.call"
             try:
-                self._write_call_file(request, outbound.call_id)
+                write_call_file(request, outbound.call_id, self._home_number, self._caller_id)
             except OSError as e:
                 self._outbound = None
                 return SendResult(success=False, error=f"phone: cannot write the call request: {e}")
-            if not await self._taken(request):
+            if not await taken(request, TAKE_TIMEOUT_S):
                 with contextlib.suppress(OSError):
                     request.unlink()
                 self._outbound = None
@@ -952,7 +978,14 @@ class PhoneAdapter(BasePlatformAdapter):
                                                          f"container running with {self._outgoing_dir} mounted?")
             logger.info("phone: calling %s (call %s)", _redact(self._home_number), outbound.call_id[:8])
             self._spawn(self._until_answered(outbound, request))
+            # Start the watcher so its finally runs even if the gateway stops right after delivery.
+            await asyncio.sleep(0)
             return SendResult(success=True)
+
+    def _remote_missed(self) -> None:
+        if self._outbound and not self._outbound.answered:
+            self._keep_missed(self._outbound.messages)
+            self._outbound = None
 
     def _say_deliveries(self, call: Call) -> None:
         if not call.saying:
@@ -981,37 +1014,6 @@ class PhoneAdapter(BasePlatformAdapter):
                     call.context.append(text)  # the caller hears it: the next question may be about it
         finally:
             call.saying = False
-
-    def _write_call_file(self, request: Path, call_id: str) -> None:
-        """Asterisk dials as soon as a call file appears, so it is written next to the dir and moved in."""
-        fd, tmp = tempfile.mkstemp(dir=request.parent.parent, prefix=".phone-call-")
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(f"Channel: Local/{self._home_number}@hermes-callout/n\n"
-                        "MaxRetries: 0\nWaitTime: 30\n"
-                        "Context: hermes-answered\nExtension: s\nPriority: 1\n"
-                        f"Setvar: CALLUUID={call_id}\n"
-                        # The dialplan drops a request that sat unclaimed (e.g. Asterisk was down).
-                        f"Setvar: __CALL_EXPIRES={int(time.time()) + 60}\n"
-                        + (f"Setvar: __CALLER_ID={self._caller_id}\n" if self._caller_id.isdigit() else ""))
-            os.rename(tmp, request)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-
-    @staticmethod
-    async def _taken(request: Path) -> bool:
-        """Asterisk appends a StartRetry line when it starts dialling, and removes the file when done."""
-        deadline = time.monotonic() + TAKE_TIMEOUT_S
-        while time.monotonic() < deadline:
-            try:
-                if "StartRetry:" in request.read_text():
-                    return True
-            except FileNotFoundError:
-                return True
-            await asyncio.sleep(0.05)
-        return False
 
     async def _until_answered(self, outbound: Outbound, request: Path) -> None:
         """Unanswered, Asterisk removes the request after ringing; then the next delivery calls again."""

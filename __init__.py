@@ -26,19 +26,24 @@ def register(ctx):
     # Imported here, not at module level, so this file also imports standalone (pytest, tools).
     from gateway.platforms._shared import env_is_connected
 
-    from .adapter import PhoneAdapter
+    from .adapter import PhoneAdapter, pbx_settings
     from .piper_stream import PiperStream
 
     # The plugin's settings page in the Desktop (plugins.entries.hermes-3310.settings) with the defaults of
     # plugin.yaml, read when the gateway starts, like platforms.phone.
     settings = {key: ctx.get_config(key, spec.get("default")) for key, spec in ctx.manifest.config_schema.items()}
+    remote = bool(pbx_settings())
+    required = ("PHONE_PIN", "PHONE_ALLOWED_CALLERS")
+    sip = () if remote else ("SIP_SERVER", "SIP_USER", "SIP_PASSWORD")
+    sip_options = () if remote else ("SIP_CALLER_ID", "SIP_IDENTIFY_EXTRA")
     ctx.register_platform(
         name="phone", label="Hermes 3310", adapter_factory=lambda config: PhoneAdapter(config, settings),
         check_fn=check_requirements, install_hint="pip install numpy piper-tts onnxruntime",
         platform_hint=f"{PLATFORM_HINT}\n\n{settings['instructions']}".strip(),
-        required_env=["PHONE_PIN", "PHONE_ALLOWED_CALLERS"],
+        # Hermes scrubs declared platform credentials from terminal children. Don't put the token on the card.
+        required_env=[*required, "PHONE_PBX_TOKEN"] if remote else list(required),
         # Without both the gateway leaves the phone off, and the Messaging page shows it is not set up.
-        is_connected=env_is_connected("PHONE_PIN", "PHONE_ALLOWED_CALLERS"),
+        is_connected=env_is_connected(*required),
         # The adapter checks callers itself; the gateway re-checks the same list (defence in depth).
         allowed_users_env="PHONE_ALLOWED_CALLERS",
         # deliver=phone calls this number (it is never seeded as a home channel the gateway notifies).
@@ -48,12 +53,12 @@ def register(ctx):
         allowlist_suppresses_pairing=True,
         # The Hermes 3310 card on the Desktop's Messaging page (labels and help come from plugin.yaml).
         dashboard_description=(
+            "Call Hermes through the shared PBX. Type the PIN, then talk." if remote else
             "Call Hermes on a normal phone line: type the PIN, then talk. Asterisk answers the line in Docker: "
             f"set it up with {Path(__file__).with_name('install-asterisk.sh')}, and run it again after changing "
             "the SIP server, user or password."),
-        dashboard_env_vars=("PHONE_PIN", "PHONE_ALLOWED_CALLERS", "SIP_SERVER", "SIP_USER", "SIP_PASSWORD",
-                            "PHONE_HOME_NUMBER", "SIP_CALLER_ID", "SIP_IDENTIFY_EXTRA"),
-        dashboard_required_env=("PHONE_PIN", "PHONE_ALLOWED_CALLERS", "SIP_SERVER", "SIP_USER", "SIP_PASSWORD"))
+        dashboard_env_vars=(*required, *sip, "PHONE_HOME_NUMBER", *sip_options),
+        dashboard_required_env=(*required, *sip))
     ctx.register_tts_provider(PiperStream())
     if language := settings["language"].strip():
         # Only for calls: the adapter transcribes with source="phone".

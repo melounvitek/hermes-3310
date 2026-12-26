@@ -8,13 +8,15 @@ import pytest
 from conftest import ROOT
 
 # Everything else outside the standard library is Hermes's: a module Hermes renames must not drop out unseen.
-THIRD_PARTY = {"numpy", "onnxruntime", "piper", "faster_whisper"}
+THIRD_PARTY = {"numpy", "onnxruntime", "piper", "faster_whisper", "websockets"}
 
 
 def hermes_imports():
     """Every ``from <Hermes module> import ...`` in the plugin, except fallbacks for older Hermes releases
     (those in an ``except`` block)."""
     for path in sorted(ROOT.glob("*.py")):
+        if path.name == "pbx_server.py":  # separate process, never imported by the plugin
+            continue
         tree = ast.parse(path.read_text(), str(path))
         fallbacks = {node for handler in ast.walk(tree) if isinstance(handler, ast.ExceptHandler)
                      for node in ast.walk(handler)}

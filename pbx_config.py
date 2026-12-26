@@ -59,9 +59,9 @@ def load_config(path: Path) -> Config:
         require(isinstance(caller_id, str) and re.fullmatch(r"[0-9]{2,17}", caller_id))
     voice = None
     if "menu_voice" in data:
-        path = data.pop("menu_voice")
-        require(isinstance(path, str) and Path(path).is_absolute() and path.endswith(".onnx"))
-        voice = Path(path)
+        model_path = data.pop("menu_voice")
+        require(isinstance(model_path, str) and Path(model_path).is_absolute() and model_path.endswith(".onnx"))
+        voice = Path(model_path)
     require(data.keys() == {"bind", "port", "audiosocket_port", "cert", "key", "instances"})
     for key in ("port", "audiosocket_port"):
         require(type(data[key]) is int and 1 <= data[key] <= 65535)
@@ -82,7 +82,8 @@ def load_config(path: Path) -> Config:
         require(isinstance(entry, dict) and entry.keys() <= {"allowed_callers", "home_number", "menu_label"})
         if "menu_label" in entry:
             label = entry["menu_label"]
-            require(isinstance(label, str) and len(label) <= 40 and all(part.isalpha() for part in re.split("[ -]", label)))
+            require(isinstance(label, str) and len(label) <= 40
+                    and all(part.isalpha() for part in re.split("[ -]", label)))
             config.labels[name] = label
         callers = entry.get("allowed_callers")
         require(isinstance(callers, list) and callers)

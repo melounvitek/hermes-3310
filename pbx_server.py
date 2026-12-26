@@ -18,7 +18,7 @@ from pbx_config import Config, load_config
 from pbx_wire import OPTIONS
 
 MENU_TIMEOUT_S = 10  # time to choose after the last prompt
-KEYS = "jedničku dvojku trojku čtyřku pětku šestku sedmičku osmičku devítku".split()
+KEYS = "Jednička Dvojka Trojka Čtyřka Pětka Šestka Sedmička Osmička Devítka".split()
 
 
 def render_menus(config):
@@ -35,7 +35,7 @@ def render_menus(config):
             raise ValueError("Czech voice required")
         menus = {}
         for choices in groups:
-            text = " ".join(f"{config.labels[name]}, stiskněte {key}." for name, key in zip(choices, KEYS))
+            text = "Stiskněte číslo. " + " ".join(f"{key}: {config.labels[name]}." for key, name in zip(KEYS, choices))
             pcm = bytes(3200).join(to_call_rate(chunk.audio_int16_bytes, chunk.sample_rate)
                                    for chunk in voice.synthesize(text))
             if not any(pcm):

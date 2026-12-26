@@ -98,8 +98,8 @@ Add `menu_voice` at the top level and replace `instances` in the example above:
 {
   "menu_voice": "/var/lib/hermes-3310-pbx/voices/cs_CZ-jirka-medium.onnx",
   "instances": {
-    "a": {"menu_label": "Vítek", "allowed_callers": ["+420777000111"], "home_number": "00420777000111"},
-    "b": {"menu_label": "Ivet", "allowed_callers": ["00420777000111"], "home_number": "00420777000111"}
+    "alice": {"menu_label": "Vítek", "allowed_callers": ["+420777000111"], "home_number": "00420777000111"},
+    "bob": {"menu_label": "Ivet", "allowed_callers": ["00420777000111"], "home_number": "00420777000111"}
   }
 }
 ```
@@ -111,15 +111,14 @@ Add `menu_voice` at the top level and replace `instances` in the example above:
   Labels must differ within a menu, ignoring case and treating hyphens as spaces. **Labels are public before
   the PIN.** Anyone spoofing the caller ID could hear them. Never put secrets in them.
 - The broker sorts only that caller's configured matches by case-sensitive ASCII instance ID and assigns keys
-  `1` through `9` in order. Ten matches or missing labels are invalid. Here the caller hears “Vítek, stiskněte
-  jedničku. Ivet, stiskněte dvojku.” Changing authorized IDs can change the keys; JSON order and availability
+  `1` through `9` in order. Ten matches or missing labels are invalid. Here the caller hears “Stiskněte číslo.
+  Jednička: Vítek. Dvojka: Ivet.” Changing authorized IDs can change the keys; JSON order and availability
   cannot. A number authorized on only one gateway still skips the menu.
 - You can press a key during playback or within ten seconds afterwards. Speech is discarded. The broker consumes
   the selection key, then the chosen gateway handles the PIN. Invalid keys, timeout, hangup or a selected gateway
   that was offline, disconnected or reconnected end the call. There is no fallback to another gateway.
-- `--check` and startup synthesize distinct menus locally before listening. A missing dependency, unusable voice
-  or invalid menu stops startup. No external speech service, downloads during calls or changes to Asterisk or
-  the gateway transport are needed. Restart the broker after provisioning changes.
+- No external speech service, downloads during calls or changes to Asterisk or the gateway transport are
+  needed. Restart the broker after provisioning changes.
 
 ### Asterisk and the broker service
 
@@ -137,9 +136,10 @@ in `phone/calls` and takes call files from `phone/outgoing`; only Asterisk and t
 paths at their defaults. Only Asterisk accesses `127.0.0.1:9094`. The server chooses a fresh UUID per outbound
 call; no client-supplied path, UUID, dial string, caller ID, AudioSocket command or DTMF reaches Asterisk.
 
-Example `hermes-3310-pbx.service` (provision separately, adjust user and paths). The startup check validates
-JSON, routes, tokens and TLS without opening listeners or dialling. Run the same `--check` command in the
-service environment to validate changes before restarting.
+Example `hermes-3310-pbx.service` (provision separately, adjust user and paths). `--check` validates JSON,
+routes, tokens and TLS and synthesizes each distinct menu locally, without listening or dialling. Run it in the
+service environment before restarting. The broker performs the same checks before listening and keeps the
+audio in memory. A missing dependency, unusable menu voice or invalid menu stops startup.
 
 ```ini
 [Unit]

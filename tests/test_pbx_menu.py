@@ -51,7 +51,7 @@ def spoken(monkeypatch):
 
 
 async def test_real_czech_menu_only_names_matching_instances_and_consumes_the_selection(spoken, pbx):
-    assert spoken == ["Vítek, stiskněte jedničku. Ivet, stiskněte dvojku."]
+    assert spoken == ["Stiskněte číslo. Jednička: Vítek. Dvojka: Ivet."]
     async with client(pbx, "a") as a, client(pbx, "b") as b, client(pbx, "c") as c:
         phone = await Phone().dial(pbx.port, pbx.calls_dir, "777000111")
         await phone.wait_for_silence()

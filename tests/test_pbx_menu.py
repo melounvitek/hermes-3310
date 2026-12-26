@@ -7,7 +7,8 @@ import uuid
 
 import pytest
 
-from conftest import CALLER, HOME_NUMBER, ROOT, VOICE, until
+from conftest import CALLER, HOME_NUMBER, PIN, ROOT, VOICE, Phone, deliver, until
+from test_pbx_client import remote
 from test_pbx_config import broker_config as broker_config, load, share_number
 from test_pbx_server import client, incoming, running_pbx as running_pbx
 
@@ -50,7 +51,6 @@ def spoken(monkeypatch):
 
 
 async def test_real_czech_menu_only_names_matching_instances_and_consumes_the_selection(spoken, pbx):
-    from conftest import Phone
     assert spoken == ["Vítek, stiskněte jedničku. Ivet, stiskněte dvojku."]
     async with client(pbx, "a") as a, client(pbx, "b") as b, client(pbx, "c") as c:
         phone = await Phone().dial(pbx.port, pbx.calls_dir, "777000111")
@@ -119,6 +119,49 @@ async def test_offline_and_reconnected_choices_are_not_replaced_or_renumbered(sh
         writer.write(b"\x03\x00\x012")
         assert await asyncio.wait_for(b.recv(), 1) == f"incoming {call} {CALLER}"
         writer.close()
+
+
+async def test_two_gateways_share_a_mobile_but_not_pins_or_outbound_messages(make_adapter, monkeypatch, pbx):
+    a = remote(make_adapter, monkeypatch, pbx)
+    b = remote(make_adapter, monkeypatch, pbx, "b", PHONE_ALLOWED_CALLERS=CALLER, PHONE_HOME_NUMBER=HOME_NUMBER)
+    assert await a.connect() and await b.connect()
+    try:
+        await until(lambda: len(pbx.sessions) == 2)
+        one, two = await asyncio.gather(Phone().dial(pbx.port, pbx.calls_dir, HOME_NUMBER),
+                                        Phone().dial(pbx.port, pbx.calls_dir, "777000111"))
+        # Barge in on both prompts. The menu key is not part of either PIN.
+        await asyncio.gather(one.press("1" + PIN + "#"), two.press("2" + PIN + "#"))
+        await until(lambda: a._calls and b._wrong_pins)
+        assert list(a._calls) == [str(one.call_id)] and not a._wrong_pins and not b._calls
+        await two.press("5678#")
+        await until(lambda: b._calls)
+        assert list(b._calls) == [str(two.call_id)]
+        await asyncio.gather(one.hang_up(), two.hang_up())
+        await until(lambda: not a._calls and not b._calls)
+
+        phones = []
+        for adapter, text in [(a, "První zpráva."), (b, "Druhá zpráva.")]:
+            assert (await deliver(adapter, text)).success
+            request = await pbx.spool.next_request()
+            assert request.number == HOME_NUMBER
+            phones.append(await pbx.spool.answer(request, pbx.port))
+        one, two = phones
+        await asyncio.gather(one.wait_for_silence(), two.wait_for_silence())
+        assert not a._calls and not b._calls
+        one.frames.clear()
+        two.frames.clear()
+        # An outbound answer goes directly to the initiator's PIN, not the shared menu.
+        await asyncio.gather(one.press("5678#"), two.press("5678#"))
+        await until(lambda: a._wrong_pins and b._calls)
+        assert not a._calls
+        await one.press(PIN + "#")
+        await asyncio.gather(one.wait_for_silence(), two.wait_for_silence())
+        await until(lambda: a._calls and next(iter(a._calls.values())).context)
+        assert next(iter(a._calls.values())).context == ["První zpráva."]
+        assert next(iter(b._calls.values())).context == ["Druhá zpráva."]
+        await asyncio.gather(one.hang_up(), two.hang_up())
+    finally:
+        await asyncio.gather(a.disconnect(), b.disconnect())
 
 
 async def test_outbound_limits_are_per_instance_even_for_the_same_mobile(short_menu, pbx):

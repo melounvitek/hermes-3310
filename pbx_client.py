@@ -101,7 +101,8 @@ class RemotePBX:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
                         self.lines.clear()
-                        self.on_missed()
+                        if self.ack and not self.ack.cancelled() and self.ack.result():
+                            self.on_missed()  # only after the PBX accepted the request
                         self.request = None
             except (OSError, ValueError, WebSocketException, asyncio.QueueFull):
                 pass  # never log handshake details, credentials or frames

@@ -34,7 +34,10 @@ class Session:
                     if len(message) != 337 or message[16] != AUDIO:
                         return
                     if line := self.calls.get(message[:16]):
-                        await asyncio.wait_for(line.send_frame(AUDIO, message[17:]), 1)
+                        try:
+                            await asyncio.wait_for(line.send_frame(AUDIO, message[17:]), 1)
+                        except OSError:
+                            line.close()  # Asterisk hung up or stalled on just this call
                     continue  # in-flight frames after a hangup are harmless
                 command, _, params = message.partition(" ")
                 identifier, _, number = params.partition(" ")
@@ -79,7 +82,7 @@ class Session:
                 await self.ws.send(f"missed {call_id}")
         except OSError:
             logging.error("PBX could not place the call")
-            await self.ws.close()
+            await self.ws.send(f"denied {call_id}")
         finally:
             if self.pbx.pending.pop(physical, None):
                 with contextlib.suppress(OSError):

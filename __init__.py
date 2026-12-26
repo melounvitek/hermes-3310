@@ -24,15 +24,15 @@ def refuse_send(args, chat_id, platform_name, pconfig) -> dict:
 
 def register(ctx):
     # Imported here, not at module level, so this file also imports standalone (pytest, tools).
-    from gateway.platforms._shared import env_is_connected, get_scoped_secret
+    from gateway.platforms._shared import env_is_connected
 
-    from .adapter import PhoneAdapter
+    from .adapter import PhoneAdapter, pbx_settings
     from .piper_stream import PiperStream
 
     # The plugin's settings page in the Desktop (plugins.entries.hermes-3310.settings) with the defaults of
     # plugin.yaml, read when the gateway starts, like platforms.phone.
     settings = {key: ctx.get_config(key, spec.get("default")) for key, spec in ctx.manifest.config_schema.items()}
-    remote = bool(get_scoped_secret("PHONE_PBX_URL"))
+    remote = bool(pbx_settings())
     required = ("PHONE_PIN", "PHONE_ALLOWED_CALLERS")
     sip = () if remote else ("SIP_SERVER", "SIP_USER", "SIP_PASSWORD")
     sip_options = () if remote else ("SIP_CALLER_ID", "SIP_IDENTIFY_EXTRA")
@@ -40,7 +40,8 @@ def register(ctx):
         name="phone", label="Hermes 3310", adapter_factory=lambda config: PhoneAdapter(config, settings),
         check_fn=check_requirements, install_hint="pip install numpy piper-tts onnxruntime",
         platform_hint=f"{PLATFORM_HINT}\n\n{settings['instructions']}".strip(),
-        required_env=list(required),
+        # Hermes scrubs declared platform credentials from terminal children. Don't put the token on the card.
+        required_env=[*required, "PHONE_PBX_TOKEN"] if remote else list(required),
         # Without both the gateway leaves the phone off, and the Messaging page shows it is not set up.
         is_connected=env_is_connected(*required),
         # The adapter checks callers itself; the gateway re-checks the same list (defence in depth).

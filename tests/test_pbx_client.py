@@ -127,6 +127,22 @@ async def test_remote_cron_ringout_and_missed_messages_stay_in_gateway(alice, pb
     await phone.hang_up()
 
 
+async def test_disconnect_before_acceptance_fails_without_storing_a_duplicate(alice, pbx):
+    pbx.spool.running = False
+    request = asyncio.create_task(deliver(alice, MESSAGE))
+    await until(lambda: pbx.pending)
+    await pbx.sessions["a"].ws.close()
+    assert not (await request).success
+    assert not alice._missed_file.exists()
+
+
+async def test_token_is_stripped_from_child_environments(alice):
+    from terminal_backends.local import build_subprocess_env, hermes_subprocess_env
+    assert os.environ.get("PHONE_PBX_TOKEN")
+    assert "PHONE_PBX_TOKEN" not in build_subprocess_env()
+    assert "PHONE_PBX_TOKEN" not in hermes_subprocess_env()
+
+
 async def test_disconnected_ring_is_kept_as_missed(alice, pbx):
     assert (await deliver(alice, MESSAGE)).success
     await pbx.sessions["a"].ws.close()
@@ -146,8 +162,9 @@ async def test_remote_adapter_rechecks_the_caller_without_foreign_suffix_matchin
     await adapter.disconnect()
 
 
-def test_remote_desktop_card_needs_no_sip_account(hermes, monkeypatch):
-    monkeypatch.setenv("PHONE_PBX_URL", "wss://pbx.private.example/phone")
+@pytest.mark.parametrize("setting", ["PHONE_PBX_URL", "PHONE_PBX_INSTANCE"])
+def test_remote_desktop_card_needs_no_sip_account(hermes, monkeypatch, setting):
+    monkeypatch.setenv(setting, "configured")
     platforms, = desktop(hermes.home, ["GET", "/api/messaging/platforms"])
     card = phone_card(platforms)
     assert [field["key"] for field in card["env_vars"]] == ["PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"]

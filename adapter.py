@@ -62,6 +62,12 @@ PIN_DIGIT_WORDS = {"nula": 0, "jedna": 1, "jeden": 1, "dva": 2, "dvě": 2, "tři
                    "šest": 6, "sedm": 7, "sedum": 7, "osm": 8, "osum": 8, "devět": 9}
 
 
+def pbx_settings():
+    values = tuple(str(get_scoped_secret("PHONE_PBX_" + key, "") or "")
+                   for key in ("URL", "INSTANCE", "TOKEN", "CA_FILE"))
+    return values if any(values) else None
+
+
 def _digits(number: str) -> str:
     return "".join(c for c in number if c.isdigit())
 
@@ -277,8 +283,7 @@ class PhoneAdapter(BasePlatformAdapter):
         # What the adapter says itself, e.g. self._phrases["pin"].
         self._phrases = {key.removeprefix("phrase_"): text for key, text in settings.items()
                          if key.startswith("phrase_")}
-        self._pbx_settings = tuple(str(get_scoped_secret("PHONE_PBX_" + key, "") or "")
-                                   for key in ("URL", "INSTANCE", "TOKEN", "CA_FILE"))
+        self._pbx_settings = pbx_settings()
         self._remote = None
         self._pin = str(get_scoped_secret("PHONE_PIN", "") or "").strip()
         self._allowed = [c.strip() for c in str(get_scoped_secret("PHONE_ALLOWED_CALLERS", "") or "").split(",")
@@ -288,7 +293,7 @@ class PhoneAdapter(BasePlatformAdapter):
         self._home = (self._allowed_entry(self._home_number) if re.fullmatch(r"[0-9]+", self._home_number)
                       else None)  # its allow-list entry: the user's identity on calls
         # Shown on Hermes's calls; set per call, so a change needs no Asterisk re-install.
-        self._caller_id = "" if any(self._pbx_settings) else str(get_scoped_secret("SIP_CALLER_ID", "") or "").strip()
+        self._caller_id = "" if self._pbx_settings else str(get_scoped_secret("SIP_CALLER_ID", "") or "").strip()
         self._outgoing_dir = Path(extra.get("outgoing_dir") or get_hermes_home() / "phone" / "outgoing").expanduser()
         self._outbound: Optional[Outbound] = None
         self._missed_file = get_hermes_home() / "phone" / "missed.json"
@@ -320,7 +325,7 @@ class PhoneAdapter(BasePlatformAdapter):
             logger.error("phone: %s, not answering calls", message)
             self._set_fatal_error("config_missing", message, retryable=False)
             return False
-        if any(self._pbx_settings):
+        if self._pbx_settings:
             try:
                 from .pbx_client import RemotePBX
                 self._remote = RemotePBX(*self._pbx_settings, self._on_call, self._remote_missed)
@@ -640,7 +645,7 @@ class PhoneAdapter(BasePlatformAdapter):
         callers without the country code (Odorik: 777000111 for 420777000111), so a shorter number of 9+
         digits matches the end of an entry; a full number must match exactly (421777000111 does not)."""
         number = _international(caller)
-        if any(self._pbx_settings):
+        if self._pbx_settings:
             # Mirror the broker's only domestic alias; a suffix in another country is not this caller.
             numbers = {number}
             if caller == number and len(number) == 9:
@@ -953,7 +958,7 @@ class PhoneAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=f"phone: at most {MAX_CALLS_PER_HOUR} calls an hour")
             self._placed.append(now)
             outbound = self._outbound = Outbound(str(uuid.uuid4()), [text])
-            if any(self._pbx_settings):
+            if self._pbx_settings:
                 if self._remote and await self._remote.dial(outbound.call_id, self._home_number):
                     return SendResult(success=True)
                 if self._outbound is outbound and not outbound.answered:

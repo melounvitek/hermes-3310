@@ -97,6 +97,31 @@ async def test_audio_and_keys_are_bound_to_the_authenticated_connection(pbx):
         wb.close()
 
 
+async def test_failed_audio_write_or_spool_does_not_end_another_call(pbx, monkeypatch):
+    async def reset(*args):
+        raise ConnectionResetError
+
+    def no_space(*args):
+        raise OSError
+
+    async with client(pbx, "a") as a:
+        one, _, wa = await incoming(pbx)
+        two, rb, wb = await incoming(pbx)
+        await a.recv()
+        await a.recv()
+        monkeypatch.setattr(pbx.sessions["a"].calls[one.bytes], "send_frame", reset)
+        await a.send(one.bytes + b"\x10" + b"a" * 320)
+        assert await asyncio.wait_for(a.recv(), 2) == f"end {one}"
+        monkeypatch.setattr("pbx_server.write_call_file", no_space)
+        request = uuid.uuid4()
+        await a.send(f"dial {request} {HOME_NUMBER}")
+        assert await a.recv() == f"denied {request}"
+        await a.send(two.bytes + b"\x10" + b"b" * 320)
+        assert await rb.readexactly(323) == b"\x10\x01\x40" + b"b" * 320
+        wa.close()
+        wb.close()
+
+
 async def test_tenants_cannot_send_raw_audiosocket_or_dtmf(pbx):
     async with client(pbx, "a") as a:
         call, reader, writer = await incoming(pbx)

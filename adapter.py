@@ -18,7 +18,6 @@ import json
 import logging
 import os
 import re
-import struct
 import tempfile
 import time
 import urllib.parse
@@ -39,24 +38,22 @@ from hermes_constants import get_hermes_home
 from tools.approval import (ack_gateway_approval, resolve_gateway_approval_card,
                             restrict_gateway_approval_card_to_deny, withdraw_gateway_approval)
 
+from .asterisk_io import (AUDIO, CALL_ID, DTMF, ERROR, HANGUP, MAX_CALLS_PER_HOUR, RING_TIMEOUT_S, TAKE_TIMEOUT_S,
+                          AudioSocket, taken, write_call_file)
 from .audio import (FRAME_BYTES, HEARD_TICK, READY_BEEP, SR, STOP_TONE, THINK_BEEP, SpeechDetector, is_garbage,
                     to_call_rate)
 
 logger = logging.getLogger(__name__)
 
-HANGUP, CALL_ID, DTMF, AUDIO, ERROR = 0x00, 0x01, 0x03, 0x10, 0xFF
 PIN_ATTEMPTS, PIN_TIMEOUT_S = 3, 20
 MAX_WRONG_PINS = 10  # in an hour, across calls; then the line answers nobody until the hour has passed
 IDLE_TIMEOUT_S = 10  # longest wait for a stopped turn to end before the next question is sent
 LOCAL_STT_TIMEOUT_S = 30  # local Whisper took 9-26 s per sentence under load on the author's machine
 HOME_NUMBER_INVALID = ("PHONE_HOME_NUMBER must be your number in the provider's dial format (digits only) "
                        "and match an entry of PHONE_ALLOWED_CALLERS")
-MAX_CALLS_PER_HOUR = 6  # a runaway cron job must not keep ringing the phone
 # Cron's English header and footer around a job's output (cron.wrap_response): not read aloud.
 CRON_WRAPPER = re.compile(r"Cronjob Response: [^\n]*\n(?:\(job_id: [^\n]*\)\n)?-+\n\n(.*?)"
                           r"(?:\n\nTo stop or manage this job, .*)?", re.S)
-TAKE_TIMEOUT_S = 5  # Asterisk takes a call file at once; one it did not take is withdrawn
-RING_TIMEOUT_S = 60  # the dialplan rings for 20 s; after this the call is given up in any case
 MISSED_KEEP_S = 24 * 3600  # a missed message older than this is stale and dropped
 KEYS_AGAIN_S = 30  # while an approval waits for a key, its keys are said again this often
 DESCRIBE_TIMEOUT_S = 15  # longest wait for the auxiliary model's description of a command
@@ -162,8 +159,8 @@ class Call:
     """One AudioSocket connection. Audio queued with ``play`` goes out as paced 20 ms frames;
     silence is sent while idle because Asterisk drops a socket that stays quiet for 2 s."""
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        self.reader, self.writer = reader, writer
+    def __init__(self, line):
+        self.line = line
         self.id = ""
         self.user_id: Optional[str] = None  # the matched allow-list entry, once the PIN was entered
         self.session_key = ""
@@ -220,19 +217,13 @@ class Call:
             await asyncio.sleep(0.02)
         await asyncio.sleep(0.1)
         with contextlib.suppress(ConnectionError, RuntimeError):
-            self.writer.write(bytes([HANGUP, 0, 0]))
-            await self.writer.drain()
-
-    async def read_frame(self) -> tuple[int, bytes]:
-        head = await self.reader.readexactly(3)
-        length = struct.unpack(">H", head[1:])[0]
-        return head[0], await self.reader.readexactly(length) if length else b""
+            await self.line.send_frame(HANGUP)
 
     async def read_frames(self) -> None:
         try:
             with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
                 while True:
-                    kind, payload = await self.read_frame()
+                    kind, payload = await self.line.read_frame()
                     if kind == HANGUP:
                         return
                     if kind == AUDIO and self.detector is not None:
@@ -268,8 +259,7 @@ class Call:
                     del self.playout[:FRAME_BYTES]
                     self.voice = self.voice and bool(self.playout)
                 frame = frame.ljust(FRAME_BYTES, b"\x00")
-                self.writer.write(bytes([AUDIO]) + struct.pack(">H", FRAME_BYTES) + frame)
-                await self.writer.drain()
+                await self.line.send_frame(AUDIO, frame)
                 next_at = max(next_at + 0.02, time.monotonic() - 0.06)  # catch up after a stall, not burst
                 await asyncio.sleep(max(0.0, next_at - time.monotonic()))
 
@@ -333,7 +323,8 @@ class PhoneAdapter(BasePlatformAdapter):
             self._set_fatal_error("config_invalid", message, retryable=False)
             return False
         try:
-            self._server = await asyncio.start_server(self._on_call, self._host, self._port)
+            self._server = await asyncio.start_server(lambda r, w: self._on_call(AudioSocket(r, w)),
+                                                      self._host, self._port)
         except OSError as e:
             logger.error("phone: cannot listen on %s:%s: %s", self._host, self._port, e)
             self._set_fatal_error("bind_failed", str(e), retryable=True)
@@ -389,11 +380,11 @@ class PhoneAdapter(BasePlatformAdapter):
         except Exception:
             logger.warning("phone: could not load the Piper voice", exc_info=True)
 
-    async def _on_call(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        call, tasks, outbound = Call(reader, writer), [], None
+    async def _on_call(self, line) -> None:
+        call, tasks, outbound = Call(line), [], None
         self._connections.add(asyncio.current_task())
         try:
-            kind, payload = await asyncio.wait_for(call.read_frame(), timeout=5)
+            kind, payload = await asyncio.wait_for(line.read_frame(), timeout=5)
             if kind != CALL_ID or len(payload) != 16:
                 return
             call.id = str(uuid.UUID(bytes=payload))
@@ -447,7 +438,7 @@ class PhoneAdapter(BasePlatformAdapter):
             if call.session_key and self._busy(call):
                 with contextlib.suppress(Exception):
                     await self._stop_turn(call)  # hung up while Hermes works: stop it
-            writer.close()
+            line.close()
             logger.info("phone: call %s ended", call.id[:8] or "?")
 
     async def _listen(self, call: Call) -> None:
@@ -940,11 +931,11 @@ class PhoneAdapter(BasePlatformAdapter):
             outbound = self._outbound = Outbound(str(uuid.uuid4()), [text])
             request = self._outgoing_dir / f"{outbound.call_id}.call"
             try:
-                self._write_call_file(request, outbound.call_id)
+                write_call_file(request, outbound.call_id, self._home_number, self._caller_id)
             except OSError as e:
                 self._outbound = None
                 return SendResult(success=False, error=f"phone: cannot write the call request: {e}")
-            if not await self._taken(request):
+            if not await taken(request, TAKE_TIMEOUT_S):
                 with contextlib.suppress(OSError):
                     request.unlink()
                 self._outbound = None
@@ -981,37 +972,6 @@ class PhoneAdapter(BasePlatformAdapter):
                     call.context.append(text)  # the caller hears it: the next question may be about it
         finally:
             call.saying = False
-
-    def _write_call_file(self, request: Path, call_id: str) -> None:
-        """Asterisk dials as soon as a call file appears, so it is written next to the dir and moved in."""
-        fd, tmp = tempfile.mkstemp(dir=request.parent.parent, prefix=".phone-call-")
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(f"Channel: Local/{self._home_number}@hermes-callout/n\n"
-                        "MaxRetries: 0\nWaitTime: 30\n"
-                        "Context: hermes-answered\nExtension: s\nPriority: 1\n"
-                        f"Setvar: CALLUUID={call_id}\n"
-                        # The dialplan drops a request that sat unclaimed (e.g. Asterisk was down).
-                        f"Setvar: __CALL_EXPIRES={int(time.time()) + 60}\n"
-                        + (f"Setvar: __CALLER_ID={self._caller_id}\n" if self._caller_id.isdigit() else ""))
-            os.rename(tmp, request)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-
-    @staticmethod
-    async def _taken(request: Path) -> bool:
-        """Asterisk appends a StartRetry line when it starts dialling, and removes the file when done."""
-        deadline = time.monotonic() + TAKE_TIMEOUT_S
-        while time.monotonic() < deadline:
-            try:
-                if "StartRetry:" in request.read_text():
-                    return True
-            except FileNotFoundError:
-                return True
-            await asyncio.sleep(0.05)
-        return False
 
     async def _until_answered(self, outbound: Outbound, request: Path) -> None:
         """Unanswered, Asterisk removes the request after ringing; then the next delivery calls again."""

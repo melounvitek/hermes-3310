@@ -8,8 +8,8 @@ import pytest
 from conftest import ROOT
 
 
-@pytest.fixture
-def config(tmp_path, monkeypatch):
+@pytest.fixture(name="config")
+def broker_config(tmp_path, monkeypatch):
     cert, key = tmp_path / 'cert.pem', tmp_path / 'key.pem'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
                     '-nodes', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',

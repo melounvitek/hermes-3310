@@ -4,6 +4,7 @@ writeprotect=yes
 
 [from-sip]
 exten => _X.,1,NoOp(Incoming call to ${EXTEN} from ${CALLERID(num)})
+${CALLER_CHECK}
  same => n,Answer()
  same => n,Wait(0.3)
  same => n,Set(CALLUUID=${UUID()})

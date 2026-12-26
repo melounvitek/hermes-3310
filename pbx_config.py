@@ -1,0 +1,88 @@
+"""Private PBX policy. No Hermes, SIP or WebSocket dependencies."""
+import ipaddress
+import json
+import os
+import re
+import ssl
+from dataclasses import dataclass, field
+from pathlib import Path
+
+INSTANCE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+TOKEN = re.compile(r"[0-9a-f]{64}")
+NUMBER = re.compile(r"(?:\+|00)?([1-9][0-9]{1,14})")
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("Invalid shared PBX configuration")  # never echo configuration or secrets
+
+
+def private_ip(host):
+    address = ipaddress.IPv4Address(str(host))
+    require(any(address in ipaddress.ip_network(net) for net in
+                ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+    return str(address)
+
+
+@dataclass
+class Config:
+    bind: str
+    port: int
+    audiosocket_port: int
+    tls: ssl.SSLContext
+    caller_id: str
+    tokens: dict = field(default_factory=dict, repr=False)
+    homes: dict = field(default_factory=dict)
+    routes: dict = field(default_factory=dict)
+    domestic: dict = field(default_factory=dict)
+
+    def route(self, caller):
+        match = NUMBER.fullmatch(caller)
+        if match:
+            return self.routes.get(match[1]) or self.domestic.get(caller)
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def load_config(path: Path) -> Config:
+    data = json.loads(path.read_text(), object_pairs_hook=unique_keys)
+    require(isinstance(data, dict))
+    caller_id = data.pop("caller_id", None)
+    if caller_id is not None:
+        require(isinstance(caller_id, str) and re.fullmatch(r"[0-9]{2,17}", caller_id))
+    require(data.keys() == {"bind", "port", "audiosocket_port", "cert", "key", "instances"})
+    for key in ("port", "audiosocket_port"):
+        require(type(data[key]) is int and 1 <= data[key] <= 65535)
+    require(data["port"] != data["audiosocket_port"])
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    for key in ("cert", "key"):
+        require(isinstance(data[key], str) and Path(data[key]).is_absolute())
+    tls.load_cert_chain(data["cert"], data["key"], password=b"")
+    config = Config(private_ip(data["bind"]), data["port"], data["audiosocket_port"], tls, caller_id or "")
+    require(isinstance(data["instances"], dict) and data["instances"])
+    for name, entry in data["instances"].items():
+        require(INSTANCE.fullmatch(name))
+        token = os.environ.get("PBX_TOKEN_" + name.replace("-", "_"), "")
+        require(TOKEN.fullmatch(token) and token not in config.tokens.values())
+        config.tokens[name] = token
+        require(isinstance(entry, dict) and entry.keys() <= {"allowed_callers", "home_number"})
+        callers = entry.get("allowed_callers")
+        require(isinstance(callers, list) and callers)
+        for caller in callers:
+            require(isinstance(caller, str) and (match := NUMBER.fullmatch(caller)))
+            number = match[1]
+            require(number not in config.routes and number not in config.domestic)
+            config.routes[number] = name
+            # Odorik also presents Czech callers without +420. Never match arbitrary suffixes.
+            if number.startswith("420") and len(number) == 12:
+                require(number[3:] not in config.routes)
+                config.domestic[number[3:]] = name
+        if "home_number" in entry:
+            home = entry["home_number"]
+            require(isinstance(home, str) and home.isascii() and home.isdigit() and config.route(home) == name)
+            config.homes[name] = home
+    return config

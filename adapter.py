@@ -277,6 +277,9 @@ class PhoneAdapter(BasePlatformAdapter):
         # What the adapter says itself, e.g. self._phrases["pin"].
         self._phrases = {key.removeprefix("phrase_"): text for key, text in settings.items()
                          if key.startswith("phrase_")}
+        self._pbx_settings = tuple(str(get_scoped_secret("PHONE_PBX_" + key, "") or "")
+                                   for key in ("URL", "INSTANCE", "TOKEN", "CA_FILE"))
+        self._remote = None
         self._pin = str(get_scoped_secret("PHONE_PIN", "") or "").strip()
         self._allowed = [c.strip() for c in str(get_scoped_secret("PHONE_ALLOWED_CALLERS", "") or "").split(",")
                          if _digits(c)]
@@ -285,7 +288,7 @@ class PhoneAdapter(BasePlatformAdapter):
         self._home = (self._allowed_entry(self._home_number) if re.fullmatch(r"[0-9]+", self._home_number)
                       else None)  # its allow-list entry: the user's identity on calls
         # Shown on Hermes's calls; set per call, so a change needs no Asterisk re-install.
-        self._caller_id = str(get_scoped_secret("SIP_CALLER_ID", "") or "").strip()
+        self._caller_id = "" if any(self._pbx_settings) else str(get_scoped_secret("SIP_CALLER_ID", "") or "").strip()
         self._outgoing_dir = Path(extra.get("outgoing_dir") or get_hermes_home() / "phone" / "outgoing").expanduser()
         self._outbound: Optional[Outbound] = None
         self._missed_file = get_hermes_home() / "phone" / "missed.json"
@@ -317,27 +320,38 @@ class PhoneAdapter(BasePlatformAdapter):
             logger.error("phone: %s, not answering calls", message)
             self._set_fatal_error("config_missing", message, retryable=False)
             return False
-        if not _is_loopback(self._host):  # AudioSocket has no authentication
+        if any(self._pbx_settings):
+            try:
+                from .pbx_client import RemotePBX
+                self._remote = RemotePBX(*self._pbx_settings, self._on_call, self._remote_missed)
+            except (ImportError, ValueError, OSError):
+                message = "check PHONE_PBX_* settings, CA and websockets installation"
+                logger.error("phone: %s", message)
+                self._set_fatal_error("config_invalid", message, retryable=False)
+                return False
+            self._spawn(self._remote.run())
+        elif not _is_loopback(self._host):  # AudioSocket has no authentication
             message = f"platforms.phone.host must be this machine (127.0.0.1), not {self._host}"
             logger.error("phone: %s, not answering calls", message)
             self._set_fatal_error("config_invalid", message, retryable=False)
             return False
-        try:
-            self._server = await asyncio.start_server(lambda r, w: self._on_call(AudioSocket(r, w)),
-                                                      self._host, self._port)
-        except OSError as e:
-            logger.error("phone: cannot listen on %s:%s: %s", self._host, self._port, e)
-            self._set_fatal_error("bind_failed", str(e), retryable=True)
-            return False
-        self.port = self._server.sockets[0].getsockname()[1]
+        else:
+            try:
+                self._server = await asyncio.start_server(lambda r, w: self._on_call(AudioSocket(r, w)),
+                                                          self._host, self._port)
+            except OSError as e:
+                logger.error("phone: cannot listen on %s:%s: %s", self._host, self._port, e)
+                self._set_fatal_error("bind_failed", str(e), retryable=True)
+                return False
+            self.port = self._server.sockets[0].getsockname()[1]
+            logger.info("phone: waiting for Asterisk on AudioSocket %s:%s (Asterisk runs in Docker, set it up with %s)",
+                        self._host, self.port, Path(__file__).with_name("install-asterisk.sh"))
         # Its own workers: a recognition left running after the cutoff must not hold up speech synthesis.
         self._stt_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="phone-stt")
         self._warm_task = asyncio.create_task(self._warm_voice())
         if self._spoken_pin:
             self._spawn(asyncio.to_thread(self._load_pin_model))
         self._mark_connected()
-        logger.info("phone: waiting for Asterisk on AudioSocket %s:%s (Asterisk runs in Docker, set it up with %s)",
-                    self._host, self.port, Path(__file__).with_name("install-asterisk.sh"))
         if self._home_number and self._home is None:
             logger.error("phone: %s, Hermes cannot call you", HOME_NUMBER_INVALID)
         if self._caller_id and not self._caller_id.isdigit():
@@ -380,20 +394,23 @@ class PhoneAdapter(BasePlatformAdapter):
         except Exception:
             logger.warning("phone: could not load the Piper voice", exc_info=True)
 
-    async def _on_call(self, line) -> None:
+    async def _on_call(self, line, caller=None) -> None:
         call, tasks, outbound = Call(line), [], None
-        self._connections.add(asyncio.current_task())
+        if not self._remote:  # the PBX connection owns its own call tasks
+            self._connections.add(asyncio.current_task())
         try:
             kind, payload = await asyncio.wait_for(line.read_frame(), timeout=5)
             if kind != CALL_ID or len(payload) != 16:
                 return
             call.id = str(uuid.UUID(bytes=payload))
-            if self._outbound and self._outbound.call_id == call.id:  # the call Hermes placed
+            if not caller and self._outbound and self._outbound.call_id == call.id:  # the call Hermes placed
                 outbound = self._outbound
                 outbound.answered = True
                 call.deliveries = outbound.messages  # deliveries until the PIN join it
+            elif caller == "":  # remote answer to a request no longer pending
+                return
             tasks = [asyncio.create_task(call.write_paced()), asyncio.create_task(call.read_frames())]
-            call.user_id = await self._admit(call, outbound is not None)
+            call.user_id = await self._admit(call, outbound is not None, caller)
             call.detector = None  # nothing said during the PIN ever goes to Hermes's speech recognition
             call.drop_utterances()
             if call.user_id is None:
@@ -554,13 +571,14 @@ class PhoneAdapter(BasePlatformAdapter):
 
     # --- access: allow-list, then PIN, before anything reaches Hermes
 
-    async def _admit(self, call: Call, outbound: bool) -> Optional[str]:
+    async def _admit(self, call: Call, outbound: bool, caller: Optional[str]) -> Optional[str]:
         """The caller's allow-list entry if the number is allowed and the PIN was entered, else None.
         A call Hermes placed went to PHONE_HOME_NUMBER, but whoever answered still needs the PIN."""
         if outbound:
             entry = self._home
         else:
-            caller = await self._caller_number(call.id)
+            if caller is None:
+                caller = await self._caller_number(call.id)
             entry = self._allowed_entry(caller)
             if entry is None:
                 logger.warning("phone: call %s from %s is not on the allow-list", call.id[:8], _redact(caller))
@@ -929,6 +947,12 @@ class PhoneAdapter(BasePlatformAdapter):
                 return SendResult(success=False, error=f"phone: at most {MAX_CALLS_PER_HOUR} calls an hour")
             self._placed.append(now)
             outbound = self._outbound = Outbound(str(uuid.uuid4()), [text])
+            if any(self._pbx_settings):
+                if self._remote and await self._remote.dial(outbound.call_id, self._home_number):
+                    return SendResult(success=True)
+                if self._outbound is outbound and not outbound.answered:
+                    self._outbound = None
+                return SendResult(success=False, error="phone: shared PBX unavailable or call refused")
             request = self._outgoing_dir / f"{outbound.call_id}.call"
             try:
                 write_call_file(request, outbound.call_id, self._home_number, self._caller_id)
@@ -944,6 +968,11 @@ class PhoneAdapter(BasePlatformAdapter):
             logger.info("phone: calling %s (call %s)", _redact(self._home_number), outbound.call_id[:8])
             self._spawn(self._until_answered(outbound, request))
             return SendResult(success=True)
+
+    def _remote_missed(self) -> None:
+        if self._outbound and not self._outbound.answered:
+            self._keep_missed(self._outbound.messages)
+            self._outbound = None
 
     def _say_deliveries(self, call: Call) -> None:
         if not call.saying:

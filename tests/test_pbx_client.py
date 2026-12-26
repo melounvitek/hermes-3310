@@ -6,8 +6,10 @@ import sys
 
 import pytest
 
-from conftest import CALLER, HOME_NUMBER, PIN, ROOT, SHORT_PHRASES, FakeSTT, Phone, deliver, until
+from conftest import CALLER, HOME_NUMBER, PIN, ROOT, SHORT_PHRASES, FakeSTT, Phone, deliver, desktop, until
 from test_call_approvals import asked, model as model
+from test_cron_delivery import cron_delivers
+from test_desktop_settings import phone_card
 from test_outbound_calls import MESSAGE, enter_pin, recording_handler
 from test_pbx_config import broker_config as broker_config
 from test_pbx_server import running_pbx as running_pbx
@@ -109,13 +111,13 @@ async def test_disconnect_withdraws_approval_and_reconnect_starts_fresh(alice, p
     await phone.hang_up()
 
 
-async def test_remote_cron_ringout_and_missed_messages_stay_in_gateway(alice, pbx):
-    assert (await deliver(alice, MESSAGE, OTHER)).success
+async def test_remote_cron_ringout_and_missed_messages_stay_in_gateway(alice, pbx, hermes):
+    assert await cron_delivers(hermes, alice, {"deliver": "phone"}, MESSAGE) is None
     request = await pbx.spool.next_request()
     assert request.number == HOME_NUMBER
     pbx.spool.ring_out(request)
     await until(lambda: alice._missed_file.exists())
-    assert json.loads(alice._missed_file.read_text())[0]["text"] == MESSAGE
+    assert MESSAGE in json.loads(alice._missed_file.read_text())[0]["text"]
     assert (await deliver(alice, "Ahoj.")).success
     phone = await pbx.spool.answer(await pbx.spool.next_request(), pbx.port)
     await phone.wait_for_silence()
@@ -130,6 +132,26 @@ async def test_disconnected_ring_is_kept_as_missed(alice, pbx):
     await pbx.sessions["a"].ws.close()
     await until(lambda: alice._missed_file.exists())
     assert json.loads(alice._missed_file.read_text())[0]["text"] == MESSAGE
+
+
+async def test_remote_adapter_rechecks_the_caller_without_foreign_suffix_matching(make_adapter, monkeypatch, pbx):
+    adapter = remote(make_adapter, monkeypatch, pbx, PHONE_ALLOWED_CALLERS="421777000111")
+    assert await adapter.connect()
+    await until(lambda: "a" in pbx.sessions)
+    phone = await Phone().dial(pbx.port, pbx.calls_dir, "777000111")
+    await phone.press(PIN + "#")
+    await asyncio.wait_for(phone.hung_up.wait(), 5)
+    assert not adapter._calls
+    await phone.hang_up()
+    await adapter.disconnect()
+
+
+def test_remote_desktop_card_needs_no_sip_account(hermes, monkeypatch):
+    monkeypatch.setenv("PHONE_PBX_URL", "wss://pbx.private.example/phone")
+    platforms, = desktop(hermes.home, ["GET", "/api/messaging/platforms"])
+    card = phone_card(platforms)
+    assert [field["key"] for field in card["env_vars"]] == ["PHONE_PIN", "PHONE_ALLOWED_CALLERS", "PHONE_HOME_NUMBER"]
+    assert "shared PBX" in card["description"]
 
 
 async def test_simulator_local_and_remote_on_same_host(phone_adapter, alice, pbx, tmp_path):

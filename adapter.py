@@ -640,6 +640,12 @@ class PhoneAdapter(BasePlatformAdapter):
         callers without the country code (Odorik: 777000111 for 420777000111), so a shorter number of 9+
         digits matches the end of an entry; a full number must match exactly (421777000111 does not)."""
         number = _international(caller)
+        if any(self._pbx_settings):
+            # Mirror the broker's only domestic alias; a suffix in another country is not this caller.
+            numbers = {number}
+            if caller == number and len(number) == 9:
+                numbers.add("420" + number)
+            return next((entry for entry in self._allowed if _international(entry) in numbers), None)
         return next((entry for entry in self._allowed if number and (
             (allowed := _international(entry)) == number
             or (9 <= len(number) < len(allowed) and allowed.endswith(number)))), None)

@@ -978,6 +978,8 @@ class PhoneAdapter(BasePlatformAdapter):
                                                          f"container running with {self._outgoing_dir} mounted?")
             logger.info("phone: calling %s (call %s)", _redact(self._home_number), outbound.call_id[:8])
             self._spawn(self._until_answered(outbound, request))
+            # Start the watcher so its finally runs even if the gateway stops right after delivery.
+            await asyncio.sleep(0)
             return SendResult(success=True)
 
     def _remote_missed(self) -> None:

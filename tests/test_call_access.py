@@ -32,11 +32,12 @@ async def test_allowed_caller_with_the_right_pin_talks_to_hermes_as_that_caller(
 async def test_pin_prompt_and_greeting_are_spoken(phone_adapter):
     phone = await Phone().dial(phone_adapter.port, calls_dir=phone_adapter.calls_dir)
     await phone.wait_for_silence()
-    prompt = phone.speech_frames()
+    assert phone.speech_frames() > 0
+    phone.frames.clear()  # the previous prompt's silence must not count as the end of the greeting
     await phone.press(PIN + "#")
     await phone.wait_for_silence()
 
-    assert prompt > 0 and phone.speech_frames() > prompt
+    assert phone.speech_frames() > 0
     await phone.hang_up()
 
 

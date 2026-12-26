@@ -41,8 +41,8 @@ own licences.
 | Software | Licence | How it is used |
 |---|---|---|
 | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | MIT | the host this plugin runs in |
-| [piper-tts](https://github.com/OHF-Voice/piper1-gpl) (with espeak-ng) | GPL-3.0-or-later | the voice; imported at runtime, installed by Hermes into its environment |
-| Piper voices, e.g. `cs_CZ-jirka-medium` | per voice, see each voice's model card | downloaded by Hermes on first use |
+| [piper-tts](https://github.com/OHF-Voice/piper1-gpl) (with espeak-ng) | GPL-3.0-or-later | gateway voice; installed separately on the PBX for the optional keypad menu |
+| Piper voices, e.g. `cs_CZ-jirka-medium` | per voice, see each voice's model card | downloaded by Hermes on first use or provisioned locally for the PBX menu |
 | [onnxruntime](https://github.com/microsoft/onnxruntime) | MIT | runs the Silero model |
 | [NumPy](https://numpy.org) | BSD-3-Clause | audio processing |
 | [Asterisk](https://www.asterisk.org) in the [andrius/asterisk](https://github.com/andrius/asterisk) image | Asterisk: GPL-2.0; image build files: MIT | separate container, pulled by `install-asterisk.sh`, talks to the plugin over AudioSocket |

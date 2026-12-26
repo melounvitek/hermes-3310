@@ -1,8 +1,9 @@
 # One private line for several Hermes gateways
 
 Optional. The normal [single-gateway installation](README.md#install) needs no changes. Use this instead when
-several independent gateways share one SIP registration. Each caller number must belong to exactly one
-instance. The caller cannot select a different gateway, even with its PIN.
+several independent gateways share one SIP registration. A caller authorized on one gateway connects directly.
+If several authorize that number, a [spoken keypad menu](#one-caller-on-several-gateways) offers only those
+gateways. The selected gateway still asks for its own PIN.
 
 ```
 Odorik ← outbound registration — Asterisk ─ loopback AudioSocket ─ pbx_server.py
@@ -31,8 +32,9 @@ gateways. The phone network isn't encrypted. Keep wire debugging and SIP tracing
 ## Provision the PBX
 
 Example paths and ports below; change them consistently. Use the same 3310 revision on both sides. Use a
-private dedicated account and `umask 077`. Install Python 3.11+, Docker and GNU `envsubst`. The broker needs
-only `websockets` (tested with 15); no Hermes, speech packages, model keys or plugins.
+private dedicated account and `umask 077`. Install Python 3.11+, Docker and GNU `envsubst`. Without overlapping
+callers the broker needs only `websockets` (tested with 15). The keypad menu adds local Piper and NumPy.
+Neither setup needs Hermes, model API keys or plugins on the PBX.
 
 ```sh
 cd /opt/hermes-3310
@@ -70,14 +72,56 @@ Under that dedicated `HERMES_HOME` (0700), provision three files (0600):
 Use a PEM TLS chain with a SAN for the gateway URL's hostname and a private, service-readable PEM key. Keep
 its CA private key off the PBX. Use international numbers without separators. `+420…`, `00420…` and `420…`
 are equivalent. A bare nine-digit domestic caller ID also matches the Czech `420` number (Odorik); no other
-suffix matching. Duplicate routes, including domestic ambiguities, reject the **entire config**. Unknown,
-malformed or offline callers are hung up, never sent to a default instance. The dialplan answers before routing,
-so rejected calls may still be billed.
+suffix matching. List the same international number on each authorized gateway, not twice on one gateway.
+A separate nine-digit route colliding with a Czech domestic alias rejects the **entire config**, even if both
+have menu labels. Unknown or malformed callers are hung up. The dialplan answers before routing, so rejected
+calls may still be billed.
 
 Optional `caller_id` is the shared line identity. Optional `home_number` enables outbound calling, must belong
 to the same instance and must match its `PHONE_HOME_NUMBER` **exactly**, digits as dialled. Only server config
 supplies numbers to the spool. The PBX permits six outbound attempts per instance per rolling hour, even after
 client reconnects. A broker restart resets this in-memory count. Set a provider spending limit too.
+
+### One caller on several gateways
+
+Only when a number has multiple matches, install the following **on the PBX**. Provision the Czech voice once
+(or copy an existing `.onnx` and its `.onnx.json` together). Use an absolute path readable by the service user.
+
+```sh
+venv/bin/python -m pip install 'piper-tts>=1.3,<2' numpy
+venv/bin/python -m piper.download_voices cs_CZ-jirka-medium --download-dir "$HERMES_HOME/voices"
+```
+
+Add `menu_voice` at the top level and replace `instances` in the example above:
+
+```json
+{
+  "menu_voice": "/var/lib/hermes-3310-pbx/voices/cs_CZ-jirka-medium.onnx",
+  "instances": {
+    "a": {"menu_label": "Vítek", "allowed_callers": ["+420777000111"], "home_number": "00420777000111"},
+    "b": {"menu_label": "Ivet", "allowed_callers": ["00420777000111"], "home_number": "00420777000111"}
+  }
+}
+```
+
+- Give each instance its own token, gateway home and PIN. Either can independently call that same mobile.
+  Outbound answers go straight to the initiating gateway's PIN, never to the menu. The hourly limit is per
+  instance, **not** per destination.
+- Use distinct, easy-to-hear `menu_label`s: 1–40 letters, optionally separated by single spaces or hyphens.
+  Labels must differ within a menu, ignoring case and treating hyphens as spaces. **Labels are public before
+  the PIN.** Anyone spoofing the caller ID could hear them. Never put secrets in them.
+- The broker sorts only that caller's configured matches by case-sensitive ASCII instance ID and assigns keys
+  `1` through `9` in order. Ten matches or missing labels are invalid. Here the caller hears “Vítek, stiskněte
+  jedničku. Ivet, stiskněte dvojku.” Changing authorized IDs can change the keys; JSON order and availability
+  cannot. A number authorized on only one gateway still skips the menu.
+- You can press a key during playback or within ten seconds afterwards. Speech is discarded. The broker consumes
+  the selection key, then the chosen gateway handles the PIN. Invalid keys, timeout, hangup or a selected gateway
+  that was offline, disconnected or reconnected end the call. There is no fallback to another gateway.
+- `--check` and startup synthesize distinct menus locally before listening. A missing dependency, unusable voice
+  or invalid menu stops startup. No external speech service, downloads during calls or changes to Asterisk or
+  the gateway transport are needed. Restart the broker after provisioning changes.
+
+### Asterisk and the broker service
 
 Render the existing Asterisk setup in shared mode. Run under the UID that owns the private directories and will
 run the broker. `--render-only` does not use Docker. After checking the files, omit it to create or replace **only**

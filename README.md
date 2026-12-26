@@ -15,7 +15,9 @@ Asterisk logs in to your SIP provider like a desk phone, so you need no public I
 
 This standalone setup is the default. To share one private Odorik registration across independent gateways,
 see [Optional shared PBX](SHARED_PBX.md) instead. Remote gateways connect outbound over authenticated TLS
-WebSockets, without SIP credentials, local Asterisk or Docker. PINs, approvals and messages stay per gateway.
+WebSockets, without SIP credentials, local Asterisk or Docker. If several gateways authorize your number, a
+[local Czech keypad menu](SHARED_PBX.md#one-caller-on-several-gateways) lets you choose. PINs, approvals,
+outbound calls and messages stay per gateway.
 
 **Status: experimental.** Its author uses it daily on a Czech line from Odorik, on Linux, for calls in both
 directions. Tested with Hermes Agent v0.22.5 and newer. Other providers, languages and set-ups have not been

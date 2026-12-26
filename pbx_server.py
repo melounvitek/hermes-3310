@@ -17,6 +17,52 @@ from asterisk_io import (AUDIO, CALL_ID, DTMF, MAX_CALLS_PER_HOUR, RING_TIMEOUT_
 from pbx_config import Config, load_config
 from pbx_wire import OPTIONS
 
+MENU_TIMEOUT_S = 10  # time to choose after the last prompt
+KEYS = "jedničku dvojku trojku čtyřku pětku šestku sedmičku osmičku devítku".split()
+
+
+def render_menus(config):
+    """Render once before listening. Disjoint routes don't need Piper or NumPy on the PBX."""
+    groups = {choices for choices in config.routes.values() if len(choices) > 1}
+    if not groups:
+        return {}
+    try:
+        from piper import PiperVoice
+        from audio import to_call_rate
+
+        voice = PiperVoice.load(config.menu_voice)
+        if voice.config.espeak_voice != "cs":
+            raise ValueError("Czech voice required")
+        menus = {}
+        for choices in groups:
+            text = " ".join(f"{config.labels[name]}, stiskněte {key}." for name, key in zip(choices, KEYS))
+            pcm = bytes(3200).join(to_call_rate(chunk.audio_int16_bytes, chunk.sample_rate)
+                                   for chunk in voice.synthesize(text))
+            if not any(pcm):
+                raise ValueError("Empty menu")
+            menus[choices] = pcm
+        return menus
+    except Exception as exc:
+        raise ValueError("Cannot render the local PBX menu") from exc
+
+
+async def play_menu(line, pcm):
+    # Asterisk drops a quiet socket: keep sending 20 ms frames while waiting for a key.
+    next_at = time.monotonic()
+    offset = 0
+    while True:
+        await line.send_frame(AUDIO, pcm[offset:offset + 320].ljust(320, b"\x00"))
+        offset += 320
+        next_at = max(next_at + 0.02, time.monotonic())
+        await asyncio.sleep(next_at - time.monotonic())
+
+
+async def menu_key(line):
+    while True:
+        kind, payload = await line.read_frame()
+        if kind != AUDIO:
+            return payload if kind == DTMF else None
+
 
 class Session:
     """Only this connection can send media to its calls. Reconnecting never resumes a call."""
@@ -109,6 +155,7 @@ class Session:
 class PBX:
     def __init__(self, config: Config, phone: Path):
         self.config = config
+        self.menus = render_menus(config)
         self.calls_dir, self.outgoing_dir = phone / "calls", phone / "outgoing"
         self.sessions, self.pending, self.placed = {}, {}, {}
 
@@ -139,6 +186,28 @@ class PBX:
         except (ConnectionClosed, ValueError, OSError):
             return
 
+    async def select(self, line, caller):
+        choices = self.config.matches(caller)
+        if len(choices) < 2:
+            return self.sessions.get(choices[0]) if choices else None
+
+        # Keep offline slots. A replacement connection must not inherit an in-progress selection.
+        slots = {str(i).encode(): self.sessions.get(name) for i, name in enumerate(choices, 1)}
+        pcm = self.menus[choices]
+        play = asyncio.create_task(play_menu(line, pcm))
+        key = asyncio.create_task(menu_key(line))
+        try:
+            done, _ = await asyncio.wait({play, key}, timeout=len(pcm) / 16000 + MENU_TIMEOUT_S,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if key in done and play not in done:
+                session = slots.get(key.result())
+                if session and self.sessions.get(session.name) is session:
+                    return session
+        finally:
+            play.cancel()
+            key.cancel()
+            await asyncio.gather(play, key, return_exceptions=True)
+
     async def asterisk(self, reader, writer):
         line = AudioSocket(reader, writer)
         try:
@@ -153,8 +222,7 @@ class PBX:
                 path = self.calls_dir / str(physical)
                 caller = path.read_text().rstrip("\n")
                 path.unlink()
-                choices = self.config.matches(caller)
-                if len(choices) == 1 and (session := self.sessions.get(choices[0])):
+                if session := await self.select(line, caller):
                     await session.bridge(line, physical, caller)
         except (asyncio.IncompleteReadError, ConnectionClosed, OSError, UnicodeError):
             return
@@ -189,7 +257,7 @@ def main():
         if not args.check:
             asyncio.run(pbx.run())
     except (ValueError, OSError):
-        parser.error("check PBX configuration, secrets, TLS files, directory permissions and ports")
+        parser.error("check PBX configuration, menu voice and dependencies, secrets, TLS files, permissions and ports")
 
 
 if __name__ == "__main__":

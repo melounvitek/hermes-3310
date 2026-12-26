@@ -153,7 +153,8 @@ class PBX:
                 path = self.calls_dir / str(physical)
                 caller = path.read_text().rstrip("\n")
                 path.unlink()
-                if session := self.sessions.get(self.config.route(caller)):
+                choices = self.config.matches(caller)
+                if len(choices) == 1 and (session := self.sessions.get(choices[0])):
                     await session.bridge(line, physical, caller)
         except (asyncio.IncompleteReadError, ConnectionClosed, OSError, UnicodeError):
             return

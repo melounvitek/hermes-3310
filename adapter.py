@@ -393,13 +393,18 @@ class PhoneAdapter(BasePlatformAdapter):
 
     async def _load_pin_model(self) -> None:
         """Keep one model warm. Until it loads, or if neither works, calls ask for the keypad."""
+        failed_once = False
         try:
-            self._pin_model = await tinyasr.TinyASR.load()
-            if self._pin_model:
-                # Also handle a worker that dies between calls. Don't retry a PIN on a second engine.
-                await self._pin_model.process.wait()
+            while worker := await tinyasr.TinyASR.load():
+                self._pin_model = worker
+                await worker.process.wait()
                 self._pin_model = None
-                logger.warning("phone: TinyASR stopped, trying local Whisper for the spoken PIN")
+                # Replace a worker lost to a timeout or cancellation, but don't loop on a broken install.
+                if failed_once and not worker.replied:
+                    logger.warning("phone: TinyASR keeps failing, trying local Whisper for the spoken PIN")
+                    break
+                failed_once = not worker.replied
+                logger.warning("phone: restarting TinyASR for the spoken PIN")
         except Exception:
             logger.warning("phone: cannot load TinyASR for the spoken PIN, trying local Whisper")
 
@@ -412,8 +417,8 @@ class PhoneAdapter(BasePlatformAdapter):
         except ImportError:  # not in a default Hermes install
             logger.error("phone: the spoken PIN needs faster-whisper (hermes pm install --extra stt-whisper, then "
                          "restart the gateway); until then calls ask for the keypad")
-        except Exception:
-            logger.error("phone: cannot load the local Whisper model for the spoken PIN")
+        except Exception as error:
+            logger.error("phone: cannot load the local Whisper model for the spoken PIN (%s)", type(error).__name__)
 
     @staticmethod
     async def _warm_voice() -> None:

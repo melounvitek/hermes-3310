@@ -12,6 +12,7 @@ TIMEOUT_S = 20
 class TinyASR:
     def __init__(self, process):
         self.process = process
+        self.replied = False
         self._lock = asyncio.Lock()
 
     @classmethod
@@ -42,6 +43,7 @@ class TinyASR:
                 text = json.loads(await self.process.stdout.readline())
                 if not isinstance(text, str):
                     raise RuntimeError("Invalid TinyASR response")
+                self.replied = True
                 return text
             except BaseException:
                 # Even on cancellation, a late reply must never reach the next caller.

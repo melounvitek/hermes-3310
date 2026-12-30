@@ -65,18 +65,18 @@ async def test_tinyasr_takes_precedence_and_stops_with_the_adapter(tiny, monkeyp
     assert process.returncode is not None
 
 
-async def test_a_failed_tinyasr_start_uses_local_whisper(tiny):
+@pytest.mark.parametrize("startup", ["process.exit(1);", "console.log('ready'); process.exit(1);"])
+async def test_a_failed_start_or_repeated_worker_death_uses_local_whisper(tiny, startup):
     from faster_whisper import WhisperModel
 
     adapter, script = tiny
-    script.write_text("process.exit(1);")
+    script.write_text(startup)
     assert await adapter.connect()
-    await until(lambda: adapter._pin_model, timeout=30)
-    assert isinstance(adapter._pin_model, WhisperModel)
+    await until(lambda: isinstance(adapter._pin_model, WhisperModel), timeout=30)
     await adapter.disconnect()
 
 
-async def test_broken_worker_keeps_keys_and_pause_and_falls_back_without_logging(tiny, monkeypatch, caplog):
+async def test_broken_worker_keeps_keys_and_pause_and_restarts_without_logging(tiny, monkeypatch, caplog):
     adapter, script = tiny
     script.write_text("""
         console.log('ready');
@@ -95,7 +95,8 @@ async def test_broken_worker_keeps_keys_and_pause_and_falls_back_without_logging
     assert str(phone.call_id) not in adapter._calls
     await phone.send_audio(bytes(32000))
     await until(lambda: str(phone.call_id) in adapter._calls)
-    await until(lambda: adapter._pin_model and adapter._pin_model is not worker, timeout=30)
+    await until(lambda: adapter._pin_model and adapter._pin_model is not worker)
+    assert isinstance(adapter._pin_model, type(worker))
     assert not stt.paths and not adapter._wrong_pins and "secret transcript" not in caplog.text
     await phone.hang_up()
     await adapter.disconnect()

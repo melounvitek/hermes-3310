@@ -32,6 +32,13 @@ with #), or said (see the spoken PIN below), and checked inside the adapter befo
 speech recognition, so an unauthenticated call never reaches Hermes. Calls from Hermes go only to the user's own number, which is fixed in the config; the remaining
 risk there is who picks up (an unlocked phone, voicemail, forwarding), so those calls ask for the PIN too.
 
+## Prefer Thinny's local TinyASR for the spoken PIN
+On 160 synthetic 4- and 6-digit PINs (one Czech Piper voice, not real callers), TinyASR heard 136 exactly
+versus 114 with Whisper base. The result depended on the input timing: prepend 320 ms of silence, push the
+whole resampled clip, finish, then read the words. Keep the model warm but give each attempt its own decoder.
+Use Thinny's installed WASM and models directly: the configured Hermes speech provider or command could send
+the PIN off the machine. Keep Whisper as the local fallback and the keypad available with neither model.
+
 ## Spoken PIN: optional, recognised locally with Whisper base (2026-11-05)
 Typing the PIN on every call is tedious, so it may also be said (`spoken_pin`, off by default). It is the whole
 PIN, so anyone in earshot can reuse it; no voice biometrics. faster-whisper on this machine recognises it and

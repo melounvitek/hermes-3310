@@ -46,7 +46,20 @@ async def test_a_timeout_discards_the_worker_not_just_this_calls_reply(worker, m
     await model.close()
 
 
-async def test_a_failed_load_does_not_leave_a_worker_running(worker):
+async def test_cancelling_a_call_cannot_pass_its_reply_to_a_waiting_call(worker):
+    model = await tinyasr.TinyASR.load()
+    first = asyncio.create_task(model.transcribe(b"stall"))
+    second = asyncio.create_task(model.transcribe(b"next"))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    with pytest.raises(RuntimeError):
+        await second
+    assert model.process.returncode is not None
+
+
+async def test_a_failed_load_rejects_the_worker(worker):
     worker.write_text("console.log('failed'); setInterval(() => {}, 1000);")
     with pytest.raises(RuntimeError):
         await tinyasr.TinyASR.load()

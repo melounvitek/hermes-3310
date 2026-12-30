@@ -34,10 +34,15 @@ class TinyASR:
 
     async def transcribe(self, pcm: bytes) -> str:
         async with asyncio.timeout(TIMEOUT_S), self._lock:
+            if self.process.returncode is not None:
+                raise RuntimeError("TinyASR stopped")
             try:
                 self.process.stdin.write(base64.b64encode(pcm) + b"\n")
                 await self.process.stdin.drain()
-                return json.loads(await self.process.stdout.readline())
+                text = json.loads(await self.process.stdout.readline())
+                if not isinstance(text, str):
+                    raise RuntimeError("Invalid TinyASR response")
+                return text
             except BaseException:
                 # Even on cancellation, a late reply must never reach the next caller.
                 await self.close()

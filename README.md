@@ -164,7 +164,7 @@ The plugin's page under the Desktop's **Settings → Plugins**, stored in `plugi
 |---|---|---|
 | `language` | – | the language you speak (`cs`), for speech recognition on calls; else Hermes's STT settings decide |
 | `instructions` | – | added to what Hermes is told on calls, e.g. the language to answer in |
-| `spoken_pin` | off | the PIN may also be said, digit by digit in Czech (see [Security](#security)); needs faster-whisper (`hermes pm install --extra stt-whisper`), ~250 MB RAM while on |
+| `spoken_pin` | off | the PIN may also be said, digit by digit in Czech; uses Thinny's local TinyASR or faster-whisper (see [Security](#security)) |
 | `approvals` | `keypad` | `keypad`: allow commands that need your OK with the keypad (see [On the call](#on-the-call)); `deny`: refuse them on calls |
 | `approval_timeout` | `120` | seconds to wait for your key after an approval was said; Hermes's `approvals.timeout` (300 s from when it asked) applies too |
 | `phrase_pin` … `phrase_missed` | English | the texts the plugin speaks itself (see the example above) |
@@ -193,10 +193,14 @@ faster model for voice turns can be set as `auxiliary.voice_chat` (Desktop: Sett
   Caller ID can be spoofed, so the allow-list alone is not enough. The gateway re-checks the caller against the
   same list.
 - With `spoken_pin` on, the PIN may be said instead of typed, so anyone who hears you can use it. It is
-  recognised on this machine (faster-whisper `base`, kept loaded while it is on) and compared in the plugin;
-  the audio and the text are then dropped, never logged or passed to Hermes. A spoken PIN counts like a typed
-  one; speech with fewer than 4 digits uses a try but does not count toward the lockout. After the PIN the call
+  recognised and checked locally, independently of your conversation speech-to-text settings. The plugin never
+  saves the PIN audio or transcript to disk, logs them or passes them to Hermes. A spoken PIN counts like a
+  typed one; speech with fewer than 4 digits uses a try but does not count toward the lockout. After the PIN the call
   goes on once you pause, so nothing you are still saying reaches Hermes (no pause within 20 s ends the call).
+- The plugin keeps one PIN model loaded. It prefers Thinny's TinyASR files in `/usr/local/lib/tinyasr` with
+  `/usr/bin/node` and `/usr/bin/ffmpeg`. It does not download TinyASR or run the configured STT command.
+  Otherwise it tries faster-whisper `base` (`hermes pm install --extra stt-whisper`, then restart the gateway;
+  142 MB download on first use, about 250 MB RAM). While loading or if recognition fails, use the keypad.
 - Command approvals are answered only on the keypad: what you say while one waits is dropped, and no transcript
   can control the gateway. A key counts only once the whole prompt was said (keys typed before are dropped), and
   only for this one run, never for the rest of the call. You approve a description, not the command: a sentence
@@ -244,7 +248,7 @@ faster model for voice turns can be set as `auxiliary.voice_chat` (Desktop: Sett
 - For the shared PBX tests, have `openssl` and `websockets>=14,<17` in the test environment. Neither is
   an added runtime requirement for standalone gateways.
 - The tests use Hermes's real plugin loader and streaming-speech pipeline; only the LLM and Hermes's speech
-  recognition are faked (the spoken-PIN tests run the local Whisper model).
+  recognition are faked. The spoken-PIN tests use local recognition and a stand-in Node worker for failure cases.
 - They run in the Python environment of a Hermes Agent v0.23.6 or newer checkout (`HERMES_AGENT_DIR`, default
   `~/.hermes/hermes-agent`) with its development extras (pytest, pytest-asyncio, pytest-timeout).
 - Tests that speak need the Piper voice in `PHONE_TEST_VOICE` (default

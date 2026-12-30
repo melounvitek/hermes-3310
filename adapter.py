@@ -38,6 +38,7 @@ from hermes_constants import get_hermes_home
 from tools.approval import (ack_gateway_approval, resolve_gateway_approval_card,
                             restrict_gateway_approval_card_to_deny, withdraw_gateway_approval)
 
+from . import tinyasr
 from .asterisk_io import (AUDIO, CALL_ID, DTMF, ERROR, HANGUP, MAX_CALLS_PER_HOUR, RING_TIMEOUT_S, TAKE_TIMEOUT_S,
                           AudioSocket, taken, write_call_file)
 from .audio import (FRAME_BYTES, HEARD_TICK, READY_BEEP, SR, STOP_TONE, THINK_BEEP, SpeechDetector, is_garbage,
@@ -135,8 +136,7 @@ def _transcribe_wav(pcm: bytes, local: bool) -> dict:
         os.unlink(path)
 
 
-def _spoken_digits(model, pcm: bytes) -> str:
-    """The Czech digits said in ``pcm``; a misheard digit word (sedmu, čest) counts as the closest one."""
+def _whisper_pin(model, pcm: bytes) -> str:
     x = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
     audio = np.interp(np.arange(0, len(x), 0.5), np.arange(len(x)), x).astype(np.float32)  # Whisper takes 16 kHz
     # Beam search with the digit words as the prompt heard digits best on phone audio; temperature 0 and the
@@ -144,8 +144,18 @@ def _spoken_digits(model, pcm: bytes) -> str:
     segments, _ = model.transcribe(audio, language="cs", beam_size=5, temperature=0.0, max_new_tokens=128,
                                    initial_prompt="nula, jedna, dva, tři, čtyři, pět, šest, sedm, osm, devět",
                                    vad_filter=False, without_timestamps=True)
+    return " ".join(segment.text for segment in segments)
+
+
+async def _spoken_digits(model, pcm: bytes) -> str:
+    """The Czech digits said in ``pcm``; a misheard digit word (sedmu, čest) counts as the closest one."""
+    if isinstance(model, tinyasr.TinyASR):
+        text = await model.transcribe(pcm)
+    else:
+        async with asyncio.timeout(LOCAL_STT_TIMEOUT_S):
+            text = await asyncio.to_thread(_whisper_pin, model, pcm)
     digits = ""
-    for word in re.findall(r"\d|[^\W\d]+", " ".join(segment.text for segment in segments).lower()):
+    for word in re.findall(r"\d|[^\W\d]+", text.lower()):
         if word.isdigit():
             digits += word
         elif close := difflib.get_close_matches(word, PIN_DIGIT_WORDS, n=1, cutoff=0.7):
@@ -307,7 +317,7 @@ class PhoneAdapter(BasePlatformAdapter):
         self._approval_timeout = float(settings["approval_timeout"])
         self._language = settings["language"].strip()
         self._spoken_pin = settings["spoken_pin"] is True
-        self._pin_model = None  # the spoken PIN's Whisper model, once loaded
+        self._pin_model = None  # the spoken PIN's local model, once loaded
         self._stt_pool: Optional[ThreadPoolExecutor] = None
         self._wrong_pins: list[float] = []  # when a wrong PIN was typed, on any call
         self._calls: dict[str, Call] = {}  # calls past the PIN, by chat id
@@ -355,7 +365,7 @@ class PhoneAdapter(BasePlatformAdapter):
         self._stt_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="phone-stt")
         self._warm_task = asyncio.create_task(self._warm_voice())
         if self._spoken_pin:
-            self._spawn(asyncio.to_thread(self._load_pin_model))
+            self._spawn(self._load_pin_model())
         self._mark_connected()
         if self._home_number and self._home is None:
             logger.error("phone: %s, Hermes cannot call you", HOME_NUMBER_INVALID)
@@ -372,23 +382,38 @@ class PhoneAdapter(BasePlatformAdapter):
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
+        if isinstance(self._pin_model, tinyasr.TinyASR):
+            await self._pin_model.close()
+        self._pin_model = None
         if self._server:
             await self._server.wait_closed()
             self._server = None
         if self._stt_pool:
             self._stt_pool.shutdown(wait=False, cancel_futures=True)
 
-    def _load_pin_model(self) -> None:
-        """Loads the spoken PIN's Whisper model once and keeps it: loading it per call saved no memory, as the
-        process keeps what the model freed. Until it is loaded, or if it cannot load, calls ask for the keypad."""
+    async def _load_pin_model(self) -> None:
+        """Keep one model warm. Until it loads, or if neither works, calls ask for the keypad."""
         try:
+            self._pin_model = await tinyasr.TinyASR.load()
+            if self._pin_model:
+                # Also handle a worker that dies between calls. Don't retry a PIN on a second engine.
+                await self._pin_model.process.wait()
+                self._pin_model = None
+                logger.warning("phone: TinyASR stopped, trying local Whisper for the spoken PIN")
+        except Exception:
+            logger.warning("phone: cannot load TinyASR for the spoken PIN, trying local Whisper")
+
+        def load_whisper():
             from faster_whisper import WhisperModel
-            self._pin_model = WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=2)
+            return WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=2)
+
+        try:
+            self._pin_model = await asyncio.to_thread(load_whisper)
         except ImportError:  # not in a default Hermes install
             logger.error("phone: the spoken PIN needs faster-whisper (hermes pm install --extra stt-whisper, then "
                          "restart the gateway); until then calls ask for the keypad")
         except Exception:
-            logger.error("phone: cannot load the local Whisper model for the spoken PIN", exc_info=True)
+            logger.error("phone: cannot load the local Whisper model for the spoken PIN")
 
     @staticmethod
     async def _warm_voice() -> None:
@@ -596,6 +621,10 @@ class PhoneAdapter(BasePlatformAdapter):
         await self._speak(call, self._phrases["pin_spoken" if model else "pin"])
         for attempt in range(PIN_ATTEMPTS):
             entered = await self._read_pin(call, model)
+            if entered is None:  # recognition failed; keep the detector for the pause after typing
+                model = None
+                await self._speak(call, self._phrases["pin"])
+                entered = await self._read_pin(call, model)
             if call.closed.is_set() or self._pin_locked(call):  # also guesses on calls that waited meanwhile
                 return None
             if hmac.compare_digest(entered.encode(), self._pin.encode()):
@@ -656,9 +685,9 @@ class PhoneAdapter(BasePlatformAdapter):
             or (9 <= len(number) < len(allowed) and allowed.endswith(number)))), None)
 
     @staticmethod
-    async def _read_pin(call: Call, model) -> str:
+    async def _read_pin(call: Call, model) -> Optional[str]:
         """Keys up to ``#``; whatever was typed when the time is up or the caller hung up. With the spoken PIN's
-        ``model``, speech before any key is the attempt: the digits it recognised, never logged."""
+        ``model``, speech before any key is the attempt: the digits it recognised, or None on engine failure."""
         entered, deadline = "", time.monotonic() + PIN_TIMEOUT_S
         key = asyncio.ensure_future(call.dtmf.get())
         speech = asyncio.ensure_future(call.utterances.get()) if model else None
@@ -678,7 +707,11 @@ class PhoneAdapter(BasePlatformAdapter):
                     key.cancel()  # a key typed meanwhile stays for the next try
                     if speech.result() is None:
                         break
-                    digits = await asyncio.to_thread(_spoken_digits, model, speech.result()[0])
+                    try:
+                        digits = await _spoken_digits(model, speech.result()[0])
+                    except Exception:  # the exception itself may contain the PIN
+                        logger.warning("phone: spoken PIN recognition failed, asking for the keypad")
+                        return None
                     return digits if len(digits) >= 4 else ""  # fewer than any PIN: noise, or no PIN said
                 else:
                     break

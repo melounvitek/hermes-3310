@@ -1,8 +1,9 @@
 """Spoken PIN (off by default): the caller may say the PIN instead of typing it. It is recognised on this machine
-with the local Whisper model and never reaches Hermes, its speech recognition or the log."""
+with TinyASR or Whisper and never reaches Hermes, its speech recognition or the log."""
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +29,76 @@ def start(make_adapter, monkeypatch):
         return adapter
 
     return start
+
+
+@pytest.fixture
+def tiny(make_adapter, monkeypatch, tmp_path):
+    """Thinny present, with a stand-in for the model that speaks the worker's pipe protocol."""
+    if not Path("/usr/bin/node").exists():
+        pytest.skip("needs Node")
+    monkeypatch.setenv("PHONE_PIN", PIN)
+    adapter = make_adapter(spoken_pin=True)
+    runtime = sys.modules[type(adapter).__module__].tinyasr
+    script = tmp_path / "worker.mjs"
+    monkeypatch.setattr(runtime, "ASSETS", tmp_path)
+    monkeypatch.setattr(runtime, "WORKER", script)
+    return adapter, script
+
+
+async def test_tinyasr_takes_precedence_and_stops_with_the_adapter(tiny, monkeypatch):
+    adapter, script = tiny
+    script.write_text("""
+        console.log('ready');
+        process.stdin.once('data', () => console.log(JSON.stringify('dvě, pět, osum, 0')));
+    """)
+    stt = FakeSTT(monkeypatch)
+    assert await adapter.connect()
+    await until(lambda: adapter._pin_model)
+    process = adapter._pin_model.process
+    phone = await Phone().dial(adapter.port, calls_dir=adapter.calls_dir)
+    await phone.wait_for_silence()
+    await phone.say(SAID)
+    await until(lambda: str(phone.call_id) in adapter._calls)
+    assert not stt.paths and process.returncode is None
+    await phone.hang_up()
+    await adapter.disconnect()
+    assert process.returncode is not None
+
+
+async def test_a_failed_tinyasr_start_uses_local_whisper(tiny):
+    from faster_whisper import WhisperModel
+
+    adapter, script = tiny
+    script.write_text("process.exit(1);")
+    assert await adapter.connect()
+    await until(lambda: adapter._pin_model, timeout=30)
+    assert isinstance(adapter._pin_model, WhisperModel)
+    await adapter.disconnect()
+
+
+async def test_broken_worker_keeps_keys_and_pause_and_falls_back_without_logging(tiny, monkeypatch, caplog):
+    adapter, script = tiny
+    script.write_text("""
+        console.log('ready');
+        process.stdin.once('data', () => { console.error('secret transcript'); console.log('secret transcript'); });
+    """)
+    stt = FakeSTT(monkeypatch)
+    assert await adapter.connect()
+    await until(lambda: adapter._pin_model)
+    worker = adapter._pin_model
+    phone = await Phone().dial(adapter.port, calls_dir=adapter.calls_dir)
+    await phone.wait_for_silence()
+    await phone.say(SAID)
+    await until(lambda: worker.process.returncode is not None)
+    await phone.say(SAID, then_silence=0)
+    await phone.press(PIN + "#")
+    assert str(phone.call_id) not in adapter._calls
+    await phone.send_audio(bytes(32000))
+    await until(lambda: str(phone.call_id) in adapter._calls)
+    await until(lambda: adapter._pin_model and adapter._pin_model is not worker, timeout=30)
+    assert not stt.paths and not adapter._wrong_pins and "secret transcript" not in caplog.text
+    await phone.hang_up()
+    await adapter.disconnect()
 
 
 async def test_saying_the_pin_lets_the_caller_in_and_none_of_it_reaches_hermes(start, monkeypatch, caplog):
@@ -133,6 +204,8 @@ async def test_without_faster_whisper_the_log_says_how_to_get_it_and_keys_work(m
     monkeypatch.setitem(sys.modules, "faster_whisper", None)  # not installed
     monkeypatch.setenv("PHONE_PIN", PIN)
     adapter = make_adapter(spoken_pin=True)
+    runtime = sys.modules[type(adapter).__module__].tinyasr
+    monkeypatch.setattr(runtime, "ASSETS", adapter.calls_dir / "missing")
     caplog.set_level(logging.ERROR, logger=type(adapter).__module__)
     assert await adapter.connect()
     await until(lambda: "hermes pm install --extra stt-whisper" in caplog.text)
